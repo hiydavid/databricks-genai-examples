@@ -18,8 +18,8 @@ the benchmark questions themselves.
 Lever numbers mean:
 
 1. Space instructions
-2. Table descriptions
-3. Column descriptions
+2. Space source descriptions
+3. Space column descriptions
 4. Example SQL / certified questions
 
 ## Before You Start
@@ -32,6 +32,15 @@ Validate that `{{target_accuracy}}` is a finite number from 0 through 1,
 `{{max_rounds}}` is a nonnegative integer, and `{{levers}}` is a list containing
 only unique values from 1 through 4. Fail before making changes if a configured
 value is malformed.
+
+Read the most recent successful `benchmark_qc` artifact for this run and require
+a nonempty lowercase SHA-256 `final_serialized_space_sha256`. Fetch the current
+full serialized Space configuration. Canonicalize it exactly like Python
+`json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
+and hash those UTF-8 bytes. Require the current hash to equal the QC final hash;
+otherwise fail with a concurrent-mutation conflict before changing the Space.
+Retain this complete configuration as the starting and first accepted
+configuration.
 
 Read the most recent artifact written by `begin_baseline_run` from the artifacts
 table (`run_id = '{{run_id}}'`, `artifact_type = 'baseline_run'`), ordered by
@@ -85,6 +94,9 @@ These rules apply to every lever:
 - Never edit benchmark questions, benchmark answers, source data, source lists,
   Metric View definitions, permissions, or other configuration outside the
   enabled levers.
+- All four levers are Space-scoped serialized-space changes. Never execute
+  `COMMENT ON TABLE`, `ALTER TABLE ... COMMENT`, or any other Unity Catalog DDL;
+  global catalog metadata may affect other Spaces and workloads.
 - Preserve unrelated human-authored configuration. Never replace or delete an
   existing instruction, description, or example merely to simplify the config.
 - If a failure cannot be fixed without benchmark leakage or an unsupported
@@ -120,10 +132,12 @@ enabled lever, stop without mutating the Space and use
 Use only enabled levers and choose the smallest structured surface that matches
 the diagnosed cause:
 
-- Use a table description to clarify a table's scope, grain, or distinction
-  from similar sources.
-- Use a column description to clarify meaning, synonyms, units, date roles,
-  stored values, or aggregation behavior.
+- Use the selected source's `description` within
+  `data_sources.tables` or `data_sources.metric_views` to clarify its scope,
+  grain, or distinction from similar sources.
+- Use the selected source's `column_configs[].description` to clarify a
+  column's meaning, synonyms, units, date roles, stored values, or aggregation
+  behavior.
 - Use one independently authored, representative example SQL only for a
   reusable query pattern that descriptions cannot express clearly.
 - Use a short global Space instruction only for genuinely global behavior.
@@ -136,6 +150,12 @@ description in the global instructions.
 Before adding example SQL, validate it through `{{warehouse_id}}` with
 `EXPLAIN` or a bounded read-only execution. Never run DDL or DML against source
 data. If the SQL cannot be validated safely, do not add it.
+
+Every mutation uses a complete serialized-space version-2 payload. Preserve all
+untouched fields; use unique 32-character lowercase hexadecimal IDs; keep
+ID-keyed arrays sorted; keep text fields as string arrays; and preserve the
+single `text_instructions` object limit. `update-space` is a full replacement,
+not a patch.
 
 ## Optimization Loop
 
@@ -166,6 +186,15 @@ Apply the smallest recommended change bundle. Record the exact value before and
 after every mutation so it can be audited or restored. Never mix unrelated
 root-cause fixes in one round.
 
+Immediately before updating, re-read the Space and require its canonical hash
+to equal the preceding accepted configuration hash. Construct and validate the
+complete staged configuration, compute its hash, apply it, then re-read and
+require the current hash to equal the staged hash. If the precondition fails,
+do not write. If the update succeeds but verification fails, conditionally
+restore the preceding accepted configuration only when the current hash still
+equals the staged hash; otherwise another writer has changed the Space, so do
+not overwrite it. Verify every rollback by re-reading and hashing the Space.
+
 ### 4. Spot-Check
 
 When Genie conversation tools are available, ask two or three targeted
@@ -187,10 +216,12 @@ it to complete, and read all results with pagination. Accept only `DONE` with:
 - A result for every baseline benchmark question ID and no other IDs
 
 Compute accuracy as `num_correct / num_questions`. A failed, cancelled,
-timed-out, unfinished, or incomplete eval has no usable accuracy. Write a
-diagnostic `optimization_result` with `status = 'FAILED'`,
-`final_accuracy = null`, the eval run ID when available, and the error; then
-fail the task without continuing.
+timed-out, unfinished, or incomplete eval has no usable accuracy. Conditionally
+roll back the candidate bundle to the preceding accepted configuration and
+verify the rollback. Then write a diagnostic `optimization_result` with
+`status = 'FAILED'`, `final_accuracy = null`, the eval run ID when available,
+the error, and the rollback outcome; fail the task without continuing. If a
+concurrent edit prevents rollback, record the conflict and never overwrite it.
 
 ## Keep, Revise, or Revert
 
@@ -209,7 +240,8 @@ Keep a bundle that demonstrates a net improvement without unacceptable
 regressions. Revise or revert a bundle that reduces `num_correct`, introduces
 regressions without a net gain, or adds complexity without measurable benefit.
 When reverting, restore only the exact optimizer-owned before values recorded
-for that bundle; never overwrite unrelated edits.
+for that bundle and only when every touched path still contains the optimizer's
+recorded after value; never overwrite unrelated or concurrent edits.
 
 Any revision or reversion is a mutation and must be followed by a valid full
 evaluation before it becomes the final state. Never leave the Space with an
@@ -230,6 +262,12 @@ Stop as soon as one of these conditions holds:
 The final eval must cover the exact baseline question IDs and evaluate the
 Space exactly as it is left.
 
+Before writing the final artifact, re-read the Space and require its canonical
+hash to equal the final accepted configuration hash. If final artifact
+persistence fails, conditionally roll back all optimizer-owned changes to the
+starting configuration, verify that rollback, and fail. Do not leave unaudited
+optimizer changes in the Space.
+
 After each round, print a concise summary containing the previous and new
 accuracy and counts, fixed and regressed question IDs, the change disposition,
 and the next action. Print a final summary after stopping.
@@ -249,13 +287,20 @@ Write one artifact row with `run_id = '{{run_id}}'`,
   changes_per_round,
   remaining_failures,
   accuracy_by_round,
-  stop_reason
+  stop_reason,
+  starting_serialized_space_sha256,
+  final_serialized_space_sha256,
+  rollback_events
 }
 ```
 
 Use `status = 'SUCCESS'` for every completed loop, including zero rounds or a
 result below target. Use the baseline eval run as `final_eval_run_id` only when
-zero rounds ran.
+zero rounds ran. The starting hash must equal the QC final hash, and the final
+hash must equal the verified Space configuration evaluated by
+`final_eval_run_id`. `rollback_events` records every attempted revision,
+reversion, failure rollback, or final-artifact rollback with its expected,
+observed, and restored hashes and whether it succeeded.
 
 `accuracy_by_round` must contain round 0 for the baseline and one entry for each
 completed round:

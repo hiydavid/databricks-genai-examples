@@ -137,12 +137,44 @@ num_questions = eval_run.num_questions if eval_run else None
 num_correct = eval_run.num_correct if eval_run else None
 num_needs_review = eval_run.num_needs_review if eval_run else None
 accuracy = None
+evaluated_benchmark_question_ids = None
 if error is None:
     if (type(num_questions) is not int or num_questions <= 0
             or type(num_correct) is not int or not 0 <= num_correct <= num_questions):
         error = "Completed baseline evaluation has missing or invalid accuracy counts"
+    elif num_questions != len(approved_ids):
+        error = (
+            "Completed baseline evaluation question count does not match "
+            "benchmark_qc approvals"
+        )
     else:
-        accuracy = num_correct / num_questions
+        try:
+            evaluated_benchmark_question_ids = []
+            page_token = None
+            while True:
+                page = w.genie.genie_list_eval_results(
+                    space_id=space_id,
+                    eval_run_id=eval_run_id,
+                    page_token=page_token,
+                )
+                evaluated_benchmark_question_ids.extend(
+                    result.benchmark_question_id for result in (page.eval_results or [])
+                )
+                page_token = page.next_page_token
+                if not page_token:
+                    break
+            if (any(not isinstance(question_id, str) or not question_id.strip()
+                    for question_id in evaluated_benchmark_question_ids)
+                    or len(set(evaluated_benchmark_question_ids))
+                    != len(evaluated_benchmark_question_ids)
+                    or set(evaluated_benchmark_question_ids) != set(approved_ids)):
+                raise ValueError(
+                    "evaluation results do not contain exactly the approved benchmark IDs"
+                )
+            accuracy = num_correct / num_questions
+        except Exception as e:
+            evaluated_benchmark_question_ids = None
+            error = f"Could not verify baseline evaluation question IDs: {e}"
 
 payload = {
     "status": "FAILED" if error else "SUCCESS",
@@ -150,6 +182,7 @@ payload = {
     "eval_run_status": status,
     "space_id": space_id,
     "benchmark_question_ids": approved_ids,
+    "evaluated_benchmark_question_ids": evaluated_benchmark_question_ids,
     "num_questions": num_questions,
     "num_correct": num_correct,
     "num_needs_review": num_needs_review,

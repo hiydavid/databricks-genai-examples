@@ -24,19 +24,19 @@ Each task writes a row to `<catalog>.<schema>.genie_agent_optimization_workflow_
 
 | Task | Type | What it does |
 |------|------|--------------|
-| `intake_and_snapshot` | Notebook | Fetches the Genie Space config (`w.genie.get_space` with the full serialized space) and writes `run_manifest` + `space_config_snapshot` artifacts. |
-| `benchmark_qc` | Genie Code | Reviews every benchmark against an explicit question/SQL rubric and executes gold SQL independently of Genie's current answer. Depending on `benchmark_policy` (see [Benchmark policies](#benchmark-policies)) it excludes bad benchmarks, repairs them without changing intent, or adds coverage-focused benchmarks up to `min_benchmarks` when at least 10 human-authored benchmarks remain valid. Writes detailed validation results, reconciled counts, approved/generated IDs, and corpus sufficiency. |
-| `begin_baseline_run` | Notebook | Requires a nonempty `approved_benchmark_question_ids` list from QC, starts a Genie benchmark eval run (`genie_create_eval_run`) on those questions, and polls it to completion. Writes a `baseline_run` artifact with the `eval_run_id`, status, accuracy counts, and any error. Failed or unfinished evaluations fail the task after diagnostics are saved. |
-| `optimize` | Genie Code | Iterative loop (up to `max_rounds`) that triages failures, selects one generalizable root-cause cluster, applies the smallest enabled lever, optionally spot-checks it, and re-evaluates the same benchmark questions. It tracks per-question regressions, preserves human-authored configuration, and revises or reverts changes that do not help. Stops on target accuracy, round exhaustion, diminishing returns, or no actionable failures. Task timeout is 4 hours because each round runs an eval. |
-| `publish_and_audit` | Notebook | Runs after upstream tasks finish, even if they failed (`run_if: ALL_DONE`). Validates required artifacts, re-reads the optimizer's `final_eval_run_id` from the Genie API to confirm the reported final accuracy, scores the human-authored benchmarks separately when QC generated any, and captures the post-optimization space snapshot (`space_config_post_opt`, full serialized space). Writes a `run_summary` with accuracy and audit completeness; incomplete audits save their errors and fail the task. |
+| `intake_and_snapshot` | Notebook | Fetches the full serialized Space, computes its canonical SHA-256 hash, carries forward workflow-generated benchmark provenance from prior successful QC tasks, and writes `run_manifest` + `space_config_snapshot` artifacts. |
+| `benchmark_qc` | Genie Code | Reviews every benchmark against an explicit question/SQL rubric and executes gold SQL independently of Genie's current answer. Depending on `benchmark_policy` (see [Benchmark policies](#benchmark-policies)) it excludes bad benchmarks, repairs them without changing intent, or adds coverage-focused benchmarks up to `min_benchmarks` when at least 10 verified human-authored benchmarks remain valid. Generated provenance persists across runs. Full-replacement updates use hash preconditions, verification, and conditional rollback. |
+| `begin_baseline_run` | Notebook | Requires a nonempty `approved_benchmark_question_ids` list from QC, starts a Genie benchmark eval run (`genie_create_eval_run`) on those questions, and polls it to completion. It paginates the result list and requires exactly the approved benchmark IDs—no missing, duplicate, or extra results—before writing a successful `baseline_run`. |
+| `optimize` | Genie Code | Iterative loop (up to `max_rounds`) that triages failures, selects one generalizable root-cause cluster, applies the smallest enabled Space-scoped lever, optionally spot-checks it, and re-evaluates the exact baseline benchmark set. Full-replacement mutations use hash preconditions and conditional rollback so concurrent edits are not overwritten. Stops on target accuracy, round exhaustion, diminishing returns, or no actionable failures. |
+| `publish_and_audit` | Notebook | Runs after upstream tasks finish, even if they failed (`run_if: ALL_DONE`). Validates provenance and configuration-hash continuity, verifies the exact baseline and final benchmark-ID sets through the Genie API, scores the human-authored subset separately, and captures the post-optimization Space snapshot. Incomplete audits save their errors and fail the task. |
 
 ### Optimization levers
 
 The `optimize` prompt can act through four levers (selectable via the `levers` job parameter):
 
 1. **Space instructions** — concise global guidance, used only when structured metadata is insufficient
-2. **Table descriptions** — `COMMENT ON TABLE ...`
-3. **Column descriptions** — `ALTER TABLE ... ALTER COLUMN ... COMMENT ...`
+2. **Source descriptions** — Space-scoped `data_sources.tables[]` or `data_sources.metric_views[]` descriptions
+3. **Column descriptions** — Space-scoped `column_configs[].description` values
 4. **Example SQL / certified questions** — curated question→SQL pairs
 
 ## Repository layout
@@ -154,11 +154,18 @@ then graded partly against it. To keep that visible, QC lists them in
 the human-authored accuracy does not, review the generated benchmarks in the
 space before trusting the gain.
 
+Generated provenance is durable across workflow runs that use the same
+artifacts table. Intake unions generated IDs from prior successful QC artifacts
+for the same Space and intersects them with the current benchmark set. A
+benchmark does not become “human-authored” merely because it existed before the
+current run. QC reports both all approved generated IDs and IDs added in the
+current run.
+
 ## Artifacts table
 
 All tasks read/write `<catalog>.<schema>.genie_agent_optimization_workflow_artifacts`:
 
-`space_config_snapshot` (written by `intake_and_snapshot`, before optimization) and `space_config_post_opt` (written by `publish_and_audit`, after optimization) pair up as the before/after audit trail of the Genie Space. Both capture the full serialized space (`get_space` with `include_serialized_space=True`) — instructions, data sources, and benchmarks — so benchmark_qc repairs and optimize's space-level changes are diffable. UC-level changes the optimizer may apply (table/column comments) live in Unity Catalog metadata, not in `get_space` output, and are recorded only in the `optimization_result` artifact.
+`space_config_snapshot` (written by `intake_and_snapshot`, before QC) and `space_config_post_opt` (written by `publish_and_audit`, after optimization) pair up as the before/after audit trail of the Genie Space. Both capture the full serialized space and its canonical SHA-256 hash. QC records its base/final hashes, and optimize records matching starting/final hashes, producing a verified hash chain from intake through publication. All optimization levers are Space-scoped, so their final state is captured by the post-optimization snapshot.
 
 | Column | Description |
 |--------|-------------|
@@ -180,7 +187,7 @@ serialized-space JSON, SQL quotes, backslashes, and newlines without manual esca
   `min_benchmarks` may run, with `is_sufficient = false` recorded in QC; the
   same warning applies when fewer than 10 approved benchmarks are human-authored.
 - **Baseline failure:** API errors, unsuccessful terminal statuses, polling
-  exhaustion, and invalid counts produce a `baseline_run` diagnostic with
+  exhaustion, invalid counts, or a result-ID set that differs from QC approvals produce a `baseline_run` diagnostic with
   `status = 'FAILED'`, an error, and `accuracy = null`; the notebook then raises
   an error. The optimizer does not run; the audit still runs and records an
   incomplete `run_summary`.
@@ -208,5 +215,5 @@ benchmark API and Genie Code automations.
 
 ## Prototype limitations
 
-- **Prompt-defined tasks**: Genie Code chooses its actions from the prompts. Downstream notebooks validate required handoff fields, and re-check the final accuracy against the named eval run, but do not independently verify every claimed optimization change. The eval-run API does not return question IDs, so the audit checks the final run covers the same number of questions as the baseline, not the exact set.
+- **Prompt-defined tasks**: Genie Code chooses its actions from the prompts. Downstream notebooks validate required handoff fields, configuration hashes, provenance, exact evaluation question IDs, and final accuracy, but cannot independently prove the optimizer's qualitative root-cause reasoning.
 - **Internal API**: the `deploy` notebook uses the `/api/2.0/alerts-internal/scheduled-insights` endpoint for Genie Code automations, which is internal and may change.

@@ -15,6 +15,7 @@
 # COMMAND ----------
 
 # DBTITLE 1,Parameters
+import hashlib
 import json
 
 # -- Parameters --
@@ -74,13 +75,18 @@ w = WorkspaceClient()
 print(f"\nFetching Genie Space config for space_id={space_id} ...")
 # A failed or missing snapshot must stop the job before QC mutates the space.
 space = w.genie.get_space(space_id=space_id, include_serialized_space=True)
-if not space.serialized_space or not isinstance(json.loads(space.serialized_space), dict):
+serialized_space = json.loads(space.serialized_space) if space.serialized_space else None
+if not isinstance(serialized_space, dict):
     raise ValueError("Genie did not return a valid serialized space snapshot")
+serialized_space_sha256 = hashlib.sha256(
+    json.dumps(serialized_space, sort_keys=True, separators=(",", ":")).encode()
+).hexdigest()
 space_config = {
     "space_id": space_id,
     "title": space.title,
     "description": space.description,
     "serialized_space": space.serialized_space,
+    "serialized_space_sha256": serialized_space_sha256,
 }
 print(f"  ✓ Space title: {space_config['title']}")
 print(f"  ✓ Serialized space captured: {len(space.serialized_space)} chars")
@@ -116,6 +122,66 @@ spark.sql(f"""
     ) USING DELTA
 """)
 
+# Preserve workflow-generated benchmark provenance across runs. The benchmark
+# schema has no origin field, so prior successful QC artifacts are the durable
+# source of truth. Only IDs still present in the current Space are carried over.
+current_benchmark_ids = []
+questions = serialized_space.get("benchmarks", {}).get("questions", [])
+if isinstance(questions, list):
+    current_benchmark_ids = [
+        question.get("id") for question in questions
+        if isinstance(question, dict) and isinstance(question.get("id"), str)
+    ]
+
+provenance_rows = spark.sql(f"""
+    SELECT run_id, artifact_type, payload, created_at
+    FROM {artifacts_table}
+    WHERE artifact_type IN ('run_manifest', 'benchmark_qc')
+    ORDER BY created_at
+""").collect()
+prior_artifacts = {}
+malformed_prior_artifacts = {}
+for row in provenance_rows:
+    prior_run_id = row["run_id"]
+    if prior_run_id == run_id:
+        continue
+    try:
+        prior_payload = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        malformed_prior_artifacts.setdefault(prior_run_id, set()).add(row["artifact_type"])
+        continue
+    if isinstance(prior_payload, dict):
+        prior_artifacts.setdefault(prior_run_id, {})[row["artifact_type"]] = prior_payload
+    else:
+        malformed_prior_artifacts.setdefault(prior_run_id, set()).add(row["artifact_type"])
+
+known_generated_ids = set()
+provenance_source_run_ids = []
+for prior_run_id, prior in prior_artifacts.items():
+    prior_manifest = prior.get("run_manifest", {})
+    prior_qc = prior.get("benchmark_qc", {})
+    if prior_manifest.get("space_id") != space_id:
+        continue
+    if "benchmark_qc" in malformed_prior_artifacts.get(prior_run_id, set()):
+        raise ValueError(f"Prior benchmark provenance is unreadable for run_id={prior_run_id}")
+    if prior_qc.get("status") != "SUCCESS":
+        continue
+    generated_ids = prior_qc.get("generated_benchmark_question_ids")
+    if not isinstance(generated_ids, list) or any(
+        not isinstance(question_id, str) or not question_id.strip()
+        for question_id in generated_ids
+    ):
+        raise ValueError(
+            f"Prior benchmark provenance is malformed for run_id={prior_run_id}"
+        )
+    known_generated_ids.update(generated_ids)
+    provenance_source_run_ids.append(prior_run_id)
+
+known_generated_benchmark_question_ids = [
+    question_id for question_id in current_benchmark_ids
+    if question_id in known_generated_ids
+]
+
 run_manifest = {
     "run_id": run_id,
     "space_id": space_id,
@@ -123,6 +189,8 @@ run_manifest = {
     "schema": schema,
     "benchmark_policy": benchmark_policy,
     "min_benchmarks": min_benchmarks,
+    "known_generated_benchmark_question_ids": known_generated_benchmark_question_ids,
+    "benchmark_provenance_source_run_ids": provenance_source_run_ids,
     "triggered_by": triggered_by or None,
     "trigger_type": trigger_type,
 }
