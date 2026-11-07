@@ -19,6 +19,7 @@ PARAMS = {
     "space_id": "test-space",
     "catalog": "test_catalog",
     "schema": "test_schema",
+    "warehouse_id": "test-warehouse",
     "triggered_by": "test provenance with 'quotes' and \\slashes",
 }
 APPROVED_IDS = [f"question-{i}" for i in range(20)]
@@ -103,6 +104,41 @@ def evaluation(status="DONE", num_questions=20, num_correct=18):
     )
 
 
+def benchmark_qc(approved_ids=None, generated_ids=None, **overrides):
+    approved_ids = list(APPROVED_IDS if approved_ids is None else approved_ids)
+    generated_ids = list(generated_ids or [])
+    generated_set = set(generated_ids)
+    human_ids = [question_id for question_id in approved_ids if question_id not in generated_set]
+    payload = {
+        "status": "SUCCESS",
+        "benchmark_policy": "repair_and_augment" if generated_ids else "validate_and_repair",
+        "min_benchmarks": 20,
+        "total": len(human_ids),
+        "valid_count": len(human_ids),
+        "repaired_count": 0,
+        "excluded_count": 0,
+        "generated_count": len(generated_ids),
+        "approved_count": len(approved_ids),
+        "human_authored_valid_count": len(human_ids),
+        "is_sufficient": len(approved_ids) >= 20 and len(human_ids) >= 10,
+        "approved_benchmark_question_ids": approved_ids,
+        "generated_benchmark_question_ids": generated_ids,
+        "validation_results": [
+            {
+                "benchmark_question_id": question_id,
+                "origin": "generated" if question_id in generated_set else "human_authored",
+                "status": "generated" if question_id in generated_set else "valid",
+                "reason_codes": [],
+                "rationale": "Validated benchmark",
+            }
+            for question_id in approved_ids
+        ],
+        "repairs": [],
+        "error": None,
+    }
+    return {**payload, **overrides}
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.store = ArtifactStore()
@@ -173,17 +209,26 @@ class WorkflowTests(unittest.TestCase):
         self.client.assert_not_called()
         self.assertEqual(self.store.calls, [])
 
+    def test_intake_records_and_validates_min_benchmarks(self):
+        self.run_notebook("intake_and_snapshot.py", min_benchmarks="25")
+        self.assertEqual(self.store.latest("run_manifest")["min_benchmarks"], 25)
+        for value in ("9", "501"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "min_benchmarks"):
+                self.run_notebook("intake_and_snapshot.py", min_benchmarks=value)
+
     def test_intake_does_not_fail_when_run_lookup_fails(self):
         self.jobs.get_run.side_effect = RuntimeError("simulated lookup failure")
         self.run_notebook("intake_and_snapshot.py", triggered_by="", job_run_id="123")
         self.assertIsNone(self.store.latest("run_manifest")["triggered_by"])
 
     def seed_complete_audit(self, final_accuracy=0.95):
-        self.store.seed("run_manifest", {"run_id": PARAMS["run_id"], "space_id": PARAMS["space_id"]})
+        self.store.seed("run_manifest", {
+            "run_id": PARAMS["run_id"], "space_id": PARAMS["space_id"], "min_benchmarks": 20,
+        })
         self.store.seed("space_config_snapshot", {
             "space_id": PARAMS["space_id"], "serialized_space": SERIALIZED_SPACE,
         })
-        self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS})
+        self.store.seed("benchmark_qc", benchmark_qc())
         self.store.seed("baseline_run", {
             "status": "SUCCESS", "eval_run_id": "test-eval", "eval_run_status": "DONE",
             "num_questions": 20, "accuracy": 0.9,
@@ -200,7 +245,7 @@ class WorkflowTests(unittest.TestCase):
         self.run_notebook("intake_and_snapshot.py")
         self.assertEqual(self.store.latest("space_config_snapshot")["serialized_space"], SERIALIZED_SPACE)
         self.assertEqual(self.store.latest("run_manifest")["triggered_by"], PARAMS["triggered_by"])
-        self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS})
+        self.store.seed("benchmark_qc", benchmark_qc())
         baseline = self.run_notebook("begin_baseline_run.py")
         self.assertEqual(baseline["accuracy"], 0.9)
         self.genie.genie_create_eval_run.assert_called_once_with(
@@ -237,6 +282,12 @@ class WorkflowTests(unittest.TestCase):
         self.client.assert_not_called()
         self.assertEqual(self.store.calls, [])
 
+    def test_configured_intake_requires_a_warehouse(self):
+        with self.assertRaisesRegex(ValueError, "warehouse_id"):
+            self.run_notebook("intake_and_snapshot.py", warehouse_id="")
+        self.client.assert_not_called()
+        self.assertEqual(self.store.calls, [])
+
     def test_initial_snapshot_failure_stops_before_artifact_writes(self):
         self.genie.get_space.side_effect = RuntimeError("simulated snapshot failure")
         with self.assertRaisesRegex(RuntimeError, "snapshot failure"):
@@ -260,6 +311,20 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIsNone(diagnostic["accuracy"])
         self.client.assert_not_called()
 
+    def test_baseline_rejects_inconsistent_qc_contract(self):
+        cases = (
+            benchmark_qc(status="FAILED", error="QC failed"),
+            benchmark_qc(approved_count=19),
+            benchmark_qc(approved_benchmark_question_ids=APPROVED_IDS[:-1] + [APPROVED_IDS[0]]),
+        )
+        for qc in cases:
+            with self.subTest(qc=qc):
+                self.store = ArtifactStore()
+                self.store.seed("benchmark_qc", qc)
+                with self.assertRaisesRegex(RuntimeError, "benchmark_qc"):
+                    self.run_notebook("begin_baseline_run.py")
+        self.genie.genie_create_eval_run.assert_not_called()
+
     def test_unreadable_qc_never_starts_evaluation(self):
         self.store.fail_reads = True
         with self.assertRaisesRegex(RuntimeError, "artifact read failure"):
@@ -271,7 +336,7 @@ class WorkflowTests(unittest.TestCase):
         for status in ("EVALUATION_FAILED", "EVALUATION_CANCELLED", "EVALUATION_TIMEOUT", "RUNNING"):
             with self.subTest(status=status):
                 self.store = ArtifactStore()
-                self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS})
+                self.store.seed("benchmark_qc", benchmark_qc())
                 self.genie.genie_get_eval_run.return_value = evaluation(status)
                 with self.assertRaisesRegex(RuntimeError, "Baseline"):
                     self.run_notebook("begin_baseline_run.py")
@@ -285,7 +350,7 @@ class WorkflowTests(unittest.TestCase):
         for method in ("genie_create_eval_run", "genie_get_eval_run"):
             with self.subTest(method=method):
                 self.setUp()
-                self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS})
+                self.store.seed("benchmark_qc", benchmark_qc())
                 getattr(self.genie, method).side_effect = RuntimeError("simulated API failure")
                 with self.assertRaisesRegex(RuntimeError, "API failure"):
                     self.run_notebook("begin_baseline_run.py")
@@ -299,14 +364,14 @@ class WorkflowTests(unittest.TestCase):
         for total, correct in ((None, 0), (0, 0), (20, None), (20, 21), (20, -1)):
             with self.subTest(total=total, correct=correct):
                 self.store = ArtifactStore()
-                self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS})
+                self.store.seed("benchmark_qc", benchmark_qc())
                 self.genie.genie_get_eval_run.return_value = evaluation(num_questions=total, num_correct=correct)
                 with self.assertRaisesRegex(RuntimeError, "accuracy counts"):
                     self.run_notebook("begin_baseline_run.py")
                 self.assertIsNone(self.store.latest("baseline_run")["accuracy"])
 
     def test_zero_accuracy_is_a_successful_completed_evaluation(self):
-        self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS})
+        self.store.seed("benchmark_qc", benchmark_qc())
         self.genie.genie_get_eval_run.return_value = evaluation(num_correct=0)
         result = self.run_notebook("begin_baseline_run.py")
         self.assertEqual(result["status"], "SUCCESS")
@@ -417,8 +482,7 @@ class WorkflowTests(unittest.TestCase):
     def test_audit_scores_human_authored_benchmarks_separately(self):
         self.seed_complete_audit()
         generated = APPROVED_IDS[15:]
-        self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS,
-                                         "generated_benchmark_question_ids": generated})
+        self.store.seed("benchmark_qc", benchmark_qc(generated_ids=generated))
         # Baseline misses 3 of 15 human-authored questions, final misses 1; generated
         # questions are all BAD in the baseline so they must not affect the split.
         for q in APPROVED_IDS[:3]:
@@ -437,16 +501,31 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(generated=generated):
                 self.setUp()
                 self.seed_complete_audit()
-                self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS,
-                                                 "generated_benchmark_question_ids": generated})
+                self.store.seed("benchmark_qc", benchmark_qc(
+                    generated_benchmark_question_ids=generated,
+                ))
                 with self.assertRaisesRegex(RuntimeError, "generated"):
+                    self.run_notebook("publish_and_audit.py")
+                self.assertFalse(self.store.latest("run_summary")["audit_complete"])
+
+    def test_audit_rejects_inconsistent_qc_counts_and_results(self):
+        cases = (
+            benchmark_qc(approved_count=19),
+            benchmark_qc(is_sufficient=False),
+            benchmark_qc(validation_results=[]),
+        )
+        for qc in cases:
+            with self.subTest(qc=qc):
+                self.setUp()
+                self.seed_complete_audit()
+                self.store.seed("benchmark_qc", qc)
+                with self.assertRaisesRegex(RuntimeError, "Benchmark QC"):
                     self.run_notebook("publish_and_audit.py")
                 self.assertFalse(self.store.latest("run_summary")["audit_complete"])
 
     def test_audit_split_failure_makes_audit_incomplete(self):
         self.seed_complete_audit()
-        self.store.seed("benchmark_qc", {"approved_benchmark_question_ids": APPROVED_IDS,
-                                         "generated_benchmark_question_ids": APPROVED_IDS[15:]})
+        self.store.seed("benchmark_qc", benchmark_qc(generated_ids=APPROVED_IDS[15:]))
         self.genie.genie_list_eval_results.side_effect = RuntimeError("simulated results failure")
         with self.assertRaisesRegex(RuntimeError, "human-authored"):
             self.run_notebook("publish_and_audit.py")

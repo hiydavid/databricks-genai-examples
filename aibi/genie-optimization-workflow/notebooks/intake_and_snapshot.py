@@ -26,6 +26,7 @@ dbutils.widgets.text("warehouse_id", "")
 dbutils.widgets.text("triggered_by", "")
 dbutils.widgets.text("job_run_id", "")
 dbutils.widgets.text("benchmark_policy", "validate_and_repair")
+dbutils.widgets.text("min_benchmarks", "20")
 
 run_id = dbutils.widgets.get("run_id").strip()
 space_id = dbutils.widgets.get("space_id").strip()
@@ -35,17 +36,22 @@ warehouse_id = dbutils.widgets.get("warehouse_id").strip()
 triggered_by = dbutils.widgets.get("triggered_by").strip()
 job_run_id = dbutils.widgets.get("job_run_id").strip()
 benchmark_policy = dbutils.widgets.get("benchmark_policy").strip()
+min_benchmarks = int(dbutils.widgets.get("min_benchmarks") or "20")
 
 # Keep dry runs free of API calls and Delta reads/writes, including partial config.
 if not all((space_id, catalog, schema)):
     dbutils.notebook.exit(json.dumps({"status": "DRY_RUN", "run_id": run_id}))
 if not run_id:
     raise ValueError("run_id is required for a configured run; use the job run ID")
+if not warehouse_id:
+    raise ValueError("warehouse_id is required for benchmark SQL validation")
 # benchmark_qc reads the policy from its prompt; reject typos here, before QC can
 # act on a value it has to guess at.
 BENCHMARK_POLICIES = ("validate_only", "validate_and_repair", "repair_and_augment")
 if benchmark_policy not in BENCHMARK_POLICIES:
     raise ValueError(f"benchmark_policy must be one of {', '.join(BENCHMARK_POLICIES)}; got {benchmark_policy!r}")
+if not 10 <= min_benchmarks <= 500:
+    raise ValueError("min_benchmarks must be an integer between 10 and 500")
 
 print("=" * 60)
 print("[TASK INTAKE] Intake & Snapshot — Prototype")
@@ -56,6 +62,7 @@ print(f"  catalog:      {catalog}")
 print(f"  schema:       {schema}")
 print(f"  warehouse_id: {warehouse_id or '(empty)'}")
 print(f"  benchmark_policy: {benchmark_policy}")
+print(f"  min_benchmarks: {min_benchmarks}")
 
 # COMMAND ----------
 
@@ -115,6 +122,7 @@ run_manifest = {
     "catalog": catalog,
     "schema": schema,
     "benchmark_policy": benchmark_policy,
+    "min_benchmarks": min_benchmarks,
     "triggered_by": triggered_by or None,
     "trigger_type": trigger_type,
 }

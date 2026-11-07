@@ -62,10 +62,16 @@ try:
     if not qc_rows:
         raise ValueError("Missing benchmark_qc artifact")
     qc = json.loads(qc_rows[0]["payload"])
+    if not isinstance(qc, dict) or qc.get("status") != "SUCCESS" or qc.get("error"):
+        raise ValueError("benchmark_qc must report SUCCESS without an error")
     ids = qc.get("approved_benchmark_question_ids") if isinstance(qc, dict) else None
     if not isinstance(ids, list) or any(not isinstance(i, str) or not i.strip() for i in ids):
         raise ValueError("benchmark_qc must provide an approved_benchmark_question_ids list of IDs")
-    approved_ids = list(dict.fromkeys(ids))
+    if len(set(ids)) != len(ids):
+        raise ValueError("benchmark_qc approved benchmark IDs must be unique")
+    if qc.get("approved_count") != len(ids):
+        raise ValueError("benchmark_qc approved_count must match its approved benchmark IDs")
+    approved_ids = ids
     if not approved_ids:
         raise ValueError("No valid benchmarks: benchmark_qc approved zero questions")
     print(f"benchmark_qc approved {len(approved_ids)} benchmark questions for evaluation")

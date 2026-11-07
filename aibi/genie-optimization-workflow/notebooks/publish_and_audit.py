@@ -24,6 +24,7 @@ dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("schema", "")
 dbutils.widgets.text("target_accuracy", "0.90")
 dbutils.widgets.text("max_rounds", "3")
+dbutils.widgets.text("min_benchmarks", "20")
 
 run_id = dbutils.widgets.get("run_id").strip()
 space_id = dbutils.widgets.get("space_id").strip()
@@ -37,10 +38,13 @@ if not run_id:
 
 target_accuracy = float(dbutils.widgets.get("target_accuracy") or "0.90")
 max_rounds = int(dbutils.widgets.get("max_rounds") or "3")
+min_benchmarks = int(dbutils.widgets.get("min_benchmarks") or "20")
 if not math.isfinite(target_accuracy) or not 0 <= target_accuracy <= 1:
     raise ValueError("target_accuracy must be between 0 and 1")
 if max_rounds < 0:
     raise ValueError("max_rounds must be a nonnegative integer")
+if not 10 <= min_benchmarks <= 500:
+    raise ValueError("min_benchmarks must be an integer between 10 and 500")
 
 print("=" * 60)
 print("[TASK PUBLISH] Publish & Audit — Prototype")
@@ -48,6 +52,7 @@ print("=" * 60)
 print(f"  run_id:          {run_id}")
 print(f"  space_id:        {space_id}")
 print(f"  target_accuracy: {target_accuracy}")
+print(f"  min_benchmarks:  {min_benchmarks}")
 
 # COMMAND ----------
 
@@ -114,22 +119,114 @@ opt = artifacts.get("optimization_result", {})
 
 if manifest.get("run_id") != run_id or manifest.get("space_id") != space_id:
     errors.append("Run manifest does not match this run and space")
+if manifest.get("min_benchmarks") != min_benchmarks:
+    errors.append("Run manifest min_benchmarks does not match this run")
 if not valid_snapshot(artifacts.get("space_config_snapshot", {})):
     errors.append("Missing or invalid pre-optimization space snapshot")
+if qc.get("status") != "SUCCESS" or qc.get("error"):
+    errors.append("Benchmark QC artifact does not report success")
+if qc.get("min_benchmarks") != min_benchmarks:
+    errors.append("Benchmark QC min_benchmarks does not match this run")
 approved_ids = qc.get("approved_benchmark_question_ids")
 if (not isinstance(approved_ids, list) or not approved_ids
-        or any(not isinstance(i, str) or not i.strip() for i in approved_ids)):
-    errors.append("QC artifact must contain a nonempty list of approved benchmark IDs")
+        or any(not isinstance(i, str) or not i.strip() for i in approved_ids)
+        or len(set(approved_ids)) != len(approved_ids)):
+    errors.append("QC artifact must contain a nonempty list of unique approved benchmark IDs")
     approved_ids = []
 # Benchmarks QC wrote itself (repair_and_augment); absent means none were added.
 generated_ids = qc.get("generated_benchmark_question_ids", [])
 if (not isinstance(generated_ids, list)
-        or any(not isinstance(i, str) or i not in approved_ids for i in generated_ids)):
-    errors.append("QC generated_benchmark_question_ids must be a list of approved benchmark IDs")
+        or any(not isinstance(i, str) or i not in approved_ids for i in generated_ids)
+        or len(set(generated_ids)) != len(generated_ids)):
+    errors.append("QC generated_benchmark_question_ids must be unique approved benchmark IDs")
     generated_ids = []
 elif approved_ids and set(approved_ids) <= set(generated_ids):
     errors.append("QC approved only generated benchmarks; no human-authored baseline remains")
 generated_ids = set(generated_ids)
+
+count_names = (
+    "total", "valid_count", "repaired_count", "excluded_count",
+    "generated_count", "approved_count", "human_authored_valid_count",
+)
+counts = {name: qc.get(name) for name in count_names}
+if any(type(value) is not int or value < 0 for value in counts.values()):
+    errors.append("Benchmark QC counts must be nonnegative integers")
+elif approved_ids:
+    if counts["total"] != counts["valid_count"] + counts["excluded_count"]:
+        errors.append("Benchmark QC total does not reconcile")
+    if counts["approved_count"] != counts["valid_count"] + counts["generated_count"]:
+        errors.append("Benchmark QC approved_count does not reconcile")
+    if counts["approved_count"] != len(approved_ids):
+        errors.append("Benchmark QC approved_count does not match approved IDs")
+    if counts["generated_count"] != len(generated_ids):
+        errors.append("Benchmark QC generated_count does not match generated IDs")
+    if counts["human_authored_valid_count"] != counts["valid_count"]:
+        errors.append("Benchmark QC human-authored count does not match valid_count")
+    if counts["repaired_count"] > counts["valid_count"]:
+        errors.append("Benchmark QC repaired_count exceeds valid_count")
+    expected_sufficient = (
+        counts["approved_count"] >= min_benchmarks
+        and counts["human_authored_valid_count"] >= 10
+    )
+    if type(qc.get("is_sufficient")) is not bool or qc["is_sufficient"] != expected_sufficient:
+        errors.append("Benchmark QC is_sufficient does not match its counts")
+
+validation_results = qc.get("validation_results")
+if (not isinstance(validation_results, list)
+        or any(not isinstance(result, dict) for result in validation_results)):
+    errors.append("Benchmark QC validation_results must be a list of objects")
+elif all(type(value) is int and value >= 0 for value in counts.values()):
+    allowed_statuses = {"valid", "repaired", "excluded", "generated"}
+    result_ids = [result.get("benchmark_question_id") for result in validation_results]
+    if (len(validation_results) != counts["total"] + counts["generated_count"]
+            or any(not isinstance(result_id, str) or not result_id.strip() for result_id in result_ids)
+            or len(set(result_ids)) != len(result_ids)
+            or any(result.get("status") not in allowed_statuses for result in validation_results)
+            or any(result.get("origin") not in {"human_authored", "generated"}
+                   for result in validation_results)
+            or any(not isinstance(result.get("reason_codes"), list)
+                   or any(not isinstance(code, str) or not code for code in result["reason_codes"])
+                   for result in validation_results)
+            or any(not isinstance(result.get("rationale"), str) for result in validation_results)):
+        errors.append("Benchmark QC validation_results are malformed or do not reconcile")
+    else:
+        by_status = {
+            status: {result["benchmark_question_id"] for result in validation_results
+                     if result["status"] == status}
+            for status in allowed_statuses
+        }
+        if len(by_status["valid"] | by_status["repaired"]) != counts["valid_count"]:
+            errors.append("Benchmark QC validation results do not match valid_count")
+        if len(by_status["repaired"]) != counts["repaired_count"]:
+            errors.append("Benchmark QC validation results do not match repaired_count")
+        if len(by_status["excluded"]) != counts["excluded_count"]:
+            errors.append("Benchmark QC validation results do not match excluded_count")
+        if by_status["generated"] != generated_ids:
+            errors.append("Benchmark QC generated validation results do not match generated IDs")
+        if any((result["status"] == "generated") != (result["origin"] == "generated")
+               for result in validation_results):
+            errors.append("Benchmark QC validation-result origins do not match statuses")
+        if ((by_status["valid"] | by_status["repaired"] | by_status["generated"])
+                != set(approved_ids)):
+            errors.append("Benchmark QC approved validation results do not match approved IDs")
+
+repairs = qc.get("repairs")
+if (not isinstance(repairs, list)
+        or any(not isinstance(repair, dict)
+               or not isinstance(repair.get("benchmark_question_id"), str)
+               or not isinstance(repair.get("field"), str)
+               or not isinstance(repair.get("rationale"), str)
+               or type(repair.get("attempts")) is not int
+               or repair["attempts"] <= 0
+               for repair in repairs)):
+    errors.append("Benchmark QC repairs must be a list")
+elif isinstance(validation_results, list) and all(isinstance(result, dict) for result in validation_results):
+    repaired_result_ids = {
+        result.get("benchmark_question_id") for result in validation_results
+        if result.get("status") == "repaired"
+    }
+    if {repair["benchmark_question_id"] for repair in repairs} != repaired_result_ids:
+        errors.append("Benchmark QC repair logs do not match repaired validation results")
 if baseline.get("eval_run_status") != "DONE" or not baseline.get("eval_run_id"):
     errors.append("Baseline evaluation did not complete successfully")
 if baseline.get("status") != "SUCCESS" or baseline.get("error"):
@@ -266,6 +363,8 @@ if qc:
     print(f"  Repaired:             {qc.get('repaired_count', 'n/a')}")
     print(f"  Excluded:             {qc.get('excluded_count', 'n/a')}")
     print(f"  Generated:            {len(generated_ids)}")
+    print(f"  Minimum required:     {min_benchmarks}")
+    print(f"  Human-authored valid: {qc.get('human_authored_valid_count', 'n/a')}")
     print(f"  Corpus sufficient:    {qc.get('is_sufficient', 'n/a')}")
 else:
     print(f"\n🔍 Benchmark QC: no artifact found")
@@ -347,6 +446,10 @@ final_status = {
     "final_accuracy": final_accuracy,
     "target_accuracy": target_accuracy,
     "target_met": target_met,
+    "min_benchmarks": min_benchmarks,
+    "approved_benchmark_count": qc.get("approved_count"),
+    "human_authored_valid_count": qc.get("human_authored_valid_count"),
+    "benchmark_corpus_sufficient": qc.get("is_sufficient"),
     # None when QC generated no benchmarks: the overall accuracies are already human-authored.
     "generated_benchmark_count": len(generated_ids),
     "human_authored_baseline_accuracy": human_baseline_accuracy,

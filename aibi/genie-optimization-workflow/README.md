@@ -25,7 +25,7 @@ Each task writes a row to `<catalog>.<schema>.genie_agent_optimization_workflow_
 | Task | Type | What it does |
 |------|------|--------------|
 | `intake_and_snapshot` | Notebook | Fetches the Genie Space config (`w.genie.get_space` with the full serialized space) and writes `run_manifest` + `space_config_snapshot` artifacts. |
-| `benchmark_qc` | Genie Code | Reviews the space's own benchmark set (question clarity, gold SQL validity, question↔SQL alignment) using its Genie benchmarking knowledge. Depending on `benchmark_policy` (see [Benchmark policies](#benchmark-policies)) it only excludes bad benchmarks, repairs them in place (up to `benchmark_repair_max_tries` passes), or also adds new ones until 15 are valid. Writes a `benchmark_qc` artifact with counts, repair rationale, the approved and generated `benchmark_question_ids`, and whether ≥15 approved benchmarks remain. |
+| `benchmark_qc` | Genie Code | Reviews every benchmark against an explicit question/SQL rubric and executes gold SQL independently of Genie's current answer. Depending on `benchmark_policy` (see [Benchmark policies](#benchmark-policies)) it excludes bad benchmarks, repairs them without changing intent, or adds coverage-focused benchmarks up to `min_benchmarks` when at least 10 human-authored benchmarks remain valid. Writes detailed validation results, reconciled counts, approved/generated IDs, and corpus sufficiency. |
 | `begin_baseline_run` | Notebook | Requires a nonempty `approved_benchmark_question_ids` list from QC, starts a Genie benchmark eval run (`genie_create_eval_run`) on those questions, and polls it to completion. Writes a `baseline_run` artifact with the `eval_run_id`, status, accuracy counts, and any error. Failed or unfinished evaluations fail the task after diagnostics are saved. |
 | `optimize` | Genie Code | Iterative loop (up to `max_rounds`) that triages failures, selects one generalizable root-cause cluster, applies the smallest enabled lever, optionally spot-checks it, and re-evaluates the same benchmark questions. It tracks per-question regressions, preserves human-authored configuration, and revises or reverts changes that do not help. Stops on target accuracy, round exhaustion, diminishing returns, or no actionable failures. Task timeout is 4 hours because each round runs an eval. |
 | `publish_and_audit` | Notebook | Runs after upstream tasks finish, even if they failed (`run_if: ALL_DONE`). Validates required artifacts, re-reads the optimizer's `final_eval_run_id` from the Genie API to confirm the reported final accuracy, scores the human-authored benchmarks separately when QC generated any, and captures the post-optimization space snapshot (`space_config_post_opt`, full serialized space). Writes a `run_summary` with accuracy and audit completeness; incomplete audits save their errors and fail the task. |
@@ -129,6 +129,7 @@ All `.py` files are Databricks notebook sources — upload them to the workspace
 | `target_accuracy` | `0.90` | Stop when accuracy reaches this |
 | `benchmark_policy` | `deploy` widget (`validate_and_repair`) | What QC may change: `validate_only`, `validate_and_repair`, or `repair_and_augment`. Any other value fails `intake_and_snapshot` |
 | `benchmark_repair_max_tries` | `3` | Repair attempts per benchmark |
+| `min_benchmarks` | `20` | Minimum approved corpus; automatic augmentation requires at least 10 valid human-authored benchmarks |
 | `warehouse_id` | `deploy` widget | SQL warehouse for validating benchmark SQL |
 | `triggered_by` | `""` | Leave empty: `intake_and_snapshot` looks up who started the run (`creator_user_name` from the Jobs API) and records it with the trigger type in the run manifest. Set it only to attribute a run to someone else, e.g. from an external orchestrator |
 
@@ -138,11 +139,12 @@ All `.py` files are Databricks notebook sources — upload them to the workspace
 |--------|---------------------------|-----------------|
 | `validate_only` | No; bad benchmarks are excluded | No |
 | `validate_and_repair` (default) | Yes, preserving each question's intent; unfixable ones are excluded | No |
-| `repair_and_augment` | Yes, as above | Yes, until exactly 15 are valid |
+| `repair_and_augment` | Yes, as above | Yes, up to `min_benchmarks`, only when at least 10 human-authored benchmarks are valid |
 
 No policy deletes benchmarks from the space; excluded benchmarks are left out of
-the approved list. `repair_and_augment` adds nothing when zero existing
-benchmarks are valid, so the run still halts.
+the approved list. `repair_and_augment` adds nothing when fewer than 10 existing
+benchmarks are valid, preventing generated questions from overwhelming a weak
+human-authored corpus.
 
 Generated benchmarks have gold SQL written by Genie Code, and the optimizer is
 then graded partly against it. To keep that visible, QC lists them in
@@ -174,8 +176,9 @@ serialized-space JSON, SQL quotes, backslashes, and newlines without manual esca
   exits before API calls or Delta reads/writes. Fully configured runs require a
   nonempty `run_id`; the job supplies it automatically.
 - **QC handoff:** missing, malformed, or empty approvals stop baseline evaluation.
-  The workflow never falls back to all benchmarks. A corpus of 1–14 approved
-  questions may run, with `is_sufficient = false` recorded in QC.
+  The workflow never falls back to all benchmarks. A corpus below
+  `min_benchmarks` may run, with `is_sufficient = false` recorded in QC; the
+  same warning applies when fewer than 10 approved benchmarks are human-authored.
 - **Baseline failure:** API errors, unsuccessful terminal statuses, polling
   exhaustion, and invalid counts produce a `baseline_run` diagnostic with
   `status = 'FAILED'`, an error, and `accuracy = null`; the notebook then raises
