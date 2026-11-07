@@ -27,14 +27,14 @@ Each task writes a row to `<catalog>.<schema>.genie_agent_optimization_workflow_
 | `intake_and_snapshot` | Notebook | Fetches the Genie Space config (`w.genie.get_space` with the full serialized space) and writes `run_manifest` + `space_config_snapshot` artifacts. |
 | `benchmark_qc` | Genie Code | Reviews the space's own benchmark set (question clarity, gold SQL validity, question↔SQL alignment) using its Genie benchmarking knowledge. Depending on `benchmark_policy` (see [Benchmark policies](#benchmark-policies)) it only excludes bad benchmarks, repairs them in place (up to `benchmark_repair_max_tries` passes), or also adds new ones until 15 are valid. Writes a `benchmark_qc` artifact with counts, repair rationale, the approved and generated `benchmark_question_ids`, and whether ≥15 approved benchmarks remain. |
 | `begin_baseline_run` | Notebook | Requires a nonempty `approved_benchmark_question_ids` list from QC, starts a Genie benchmark eval run (`genie_create_eval_run`) on those questions, and polls it to completion. Writes a `baseline_run` artifact with the `eval_run_id`, status, accuracy counts, and any error. Failed or unfinished evaluations fail the task after diagnostics are saved. |
-| `optimize` | Genie Code | Iterative loop (up to `max_rounds`), each round has four phases: ANALYZE (classify failures by root cause), RECOMMEND (specific changes + expected impact), ACT (apply levers), RE-EVALUATE (rerun the same benchmark questions as the baseline). Stops early when accuracy ≥ `target_accuracy`. Changes stack — never reverted between rounds. Task timeout is 4 hours, since each round runs its own eval. |
+| `optimize` | Genie Code | Iterative loop (up to `max_rounds`) that triages failures, selects one generalizable root-cause cluster, applies the smallest enabled lever, optionally spot-checks it, and re-evaluates the same benchmark questions. It tracks per-question regressions, preserves human-authored configuration, and revises or reverts changes that do not help. Stops on target accuracy, round exhaustion, diminishing returns, or no actionable failures. Task timeout is 4 hours because each round runs an eval. |
 | `publish_and_audit` | Notebook | Runs after upstream tasks finish, even if they failed (`run_if: ALL_DONE`). Validates required artifacts, re-reads the optimizer's `final_eval_run_id` from the Genie API to confirm the reported final accuracy, scores the human-authored benchmarks separately when QC generated any, and captures the post-optimization space snapshot (`space_config_post_opt`, full serialized space). Writes a `run_summary` with accuracy and audit completeness; incomplete audits save their errors and fail the task. |
 
 ### Optimization levers
 
 The `optimize` prompt can act through four levers (selectable via the `levers` job parameter):
 
-1. **Space instructions** — append general guidance to the Genie Space
+1. **Space instructions** — concise global guidance, used only when structured metadata is insufficient
 2. **Table descriptions** — `COMMENT ON TABLE ...`
 3. **Column descriptions** — `ALTER TABLE ... ALTER COLUMN ... COMMENT ...`
 4. **Example SQL / certified questions** — curated question→SQL pairs
