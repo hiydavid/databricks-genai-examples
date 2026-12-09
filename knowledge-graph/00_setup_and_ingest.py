@@ -37,7 +37,7 @@ dbutils.widgets.text("volume", "raw_docs", "UC Volume for PDFs")
 dbutils.widgets.text("sec_user_agent", "DatabricksGenAIExample contact@example.com", "SEC EDGAR User-Agent")
 dbutils.widgets.text("lakebase_endpoint", "", "Lakebase Endpoint Path (projects/.../endpoints/...)")
 dbutils.widgets.text("lakebase_database", "databricks_postgres", "Lakebase Postgres DB")
-dbutils.widgets.text("embedding_model", "databricks-gte-large-en", "Embeddings Model (1024d)")
+dbutils.widgets.text("embedding_model", "system.ai.gte-large-en", "Embeddings Model (1024d)")
 dbutils.widgets.text("chat_model", "system.ai.meta-llama-3-3-70b-instruct", "Unity Gateway Chat Model")
 dbutils.widgets.text("max_chars_per_section", "9000", "Max chars per 10-K section")
 

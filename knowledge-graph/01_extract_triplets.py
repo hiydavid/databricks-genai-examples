@@ -6,7 +6,7 @@
 # MAGIC This notebook turns the SEC Form 10-K PDFs ingested in `00_setup_and_ingest.py` into a clean, governed Knowledge Graph in Unity Catalog Delta tables:
 # MAGIC
 # MAGIC 1. **Parse PDFs** using `ai_parse_document(content, MAP('version', '2.0', ...))` -> `kg_raw_parsed`.
-# MAGIC 2. **Chunk parsed elements** from `document.elements[]` into sentence-aware overlapping passages -> `kg_passages`.
+# MAGIC 2. **Semantic chunking & context enrichment** using `ai_prep_search(parsed, MAP('schema', ...))` (requires DBR 18.2+ / Serverless env v3+) -> `kg_prepped_docs` & `kg_passages` (`chunk_to_retrieve` for extraction/LLM context, `chunk_to_embed` for vector indexing).
 # MAGIC 3. **Extract entities & relations (triplets)** using task-specific `ai_extract(..., MAP('version', '2.1', 'mode', 'precision', 'enableConfidenceScores', 'true', ...))` with a pinned `enum` ontology -> `kg_raw_extractions` & `kg_raw_mentions`.
 # MAGIC 4. **Resolve entity aliases** across filings (e.g., `TSMC` / `Taiwan Semiconductor Manufacturing Company Limited`, `AMD` / `Advanced Micro Devices, Inc.`) using trigram Jaccard + containment + acronym union-find, emitting auditable `SAME_AS` edges -> `kg_gold_triplets`, `kg_nodes`, and `kg_edges`.
 # MAGIC
@@ -26,6 +26,7 @@ MAX_PASSAGES_PER_DOC = int(dbutils.widgets.get("max_passages_per_doc") or "15")
 
 PDF_DIR = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}/sec_10k"
 RAW_PARSED_TABLE = f"{CATALOG}.{SCHEMA}.kg_raw_parsed"
+PREPPED_DOCS_TABLE = f"{CATALOG}.{SCHEMA}.kg_prepped_docs"
 PASSAGES_TABLE = f"{CATALOG}.{SCHEMA}.kg_passages"
 RAW_EXTRACTIONS_TABLE = f"{CATALOG}.{SCHEMA}.kg_raw_extractions"
 RAW_MENTIONS_TABLE = f"{CATALOG}.{SCHEMA}.kg_raw_mentions"
@@ -88,79 +89,99 @@ ORDER BY doc_name
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 2. Chunk `document.elements[]` into Overlapping Passages
+# MAGIC ## 2. Semantic Chunking & Context Enrichment with `ai_prep_search()`
 # MAGIC
-# MAGIC `ai_parse_document` v2.0 stores extracted text in `document.elements[]` (there is no `document.text` field).
-# MAGIC Here we concatenate text elements per filing and apply sentence-aware chunking from `graph_pipeline.py`.
+# MAGIC Chaining `ai_prep_search(parsed, MAP('schema', ...))` directly onto `ai_parse_document` output (requires **DBR 18.2+** or **Serverless environment v3+**) splits each filing into semantic chunks and emits two distinct fields per chunk:
+# MAGIC - **`chunk_to_retrieve`** — raw chunk text, fed into `ai_extract` below and shown to the LLM at retrieval time.
+# MAGIC - **`chunk_to_embed`** — enriched with Document Title, Section Header, Page Number, extracted document metadata (`company`, `document_type`, `fiscal_year`), a generated context sentence, and table summaries — embedded in Notebook 02 for `graph.chunks`.
 # MAGIC
-# MAGIC > **Tip (DBR 18.2+):** On DBR 18.2+ / serverless env v3+, you can alternatively replace manual chunking with built-in `ai_prep_search(parsed)` and explode `variant_get(prep, '$.document.contents', 'ARRAY<VARIANT>')`.
+# MAGIC Materializing `kg_prepped_docs` once ensures `ai_prep_search()` is never re-invoked downstream.
 
 # COMMAND ----------
 
 from pyspark.sql import Row
 from pyspark.sql import types as T
-from graph_pipeline import chunk_document
 
-parsed_rows = spark.sql(
+# Step 2a: Run ai_prep_search() once per parsed PDF and persist to Delta.
+spark.sql(
     f"""
+CREATE OR REPLACE TABLE {PREPPED_DOCS_TABLE} AS
 SELECT
-  doc_name AS doc_id,
+  doc_id,
+  doc_name,
   company,
-  concat_ws(
-    concat(chr(10), chr(10)),
-    transform(
-      filter(
-        from_json(
-          to_json(parsed:document.elements),
-          'ARRAY<STRUCT<id:INT,type:STRING,content:STRING>>'
-        ),
-        e -> e.type IN ('text', 'title', 'section_header', 'table') AND e.content IS NOT NULL
-      ),
-      e -> e.content
-    )
-  ) AS full_text
+  ai_prep_search(
+    parsed,
+    MAP('schema', '["company", "document_type", "fiscal_year"]')
+  ) AS prepped
 FROM {RAW_PARSED_TABLE}
 WHERE is_variant_null(parse_error)
 """
-).collect()
-
-passage_rows = []
-for r in parsed_rows:
-    doc_passages = chunk_document(
-        doc_id=r["doc_id"],
-        text=r["full_text"] or "",
-        company=r["company"],
-        size=1400,
-        overlap=180,
-    )[:MAX_PASSAGES_PER_DOC]
-    for p in doc_passages:
-        passage_rows.append(
-            Row(
-                chunk_id=p.chunk_id,
-                doc_id=p.doc_id,
-                company=p.company,
-                chunk_index=p.chunk_index,
-                text=p.text,
-            )
-        )
-
-PASSAGES_SCHEMA = T.StructType(
-    [
-        T.StructField("chunk_id", T.StringType(), False),
-        T.StructField("doc_id", T.StringType(), False),
-        T.StructField("company", T.StringType(), False),
-        T.StructField("chunk_index", T.IntegerType(), False),
-        T.StructField("text", T.StringType(), False),
-    ]
 )
 
-passages_df = spark.createDataFrame(passage_rows, schema=PASSAGES_SCHEMA)
-passages_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(
-    PASSAGES_TABLE
+# Step 2b: Explode prepped:document.contents into kg_passages (capped per filing via MAX_PASSAGES_PER_DOC).
+spark.sql(
+    f"""
+CREATE OR REPLACE TABLE {PASSAGES_TABLE} AS
+WITH exploded AS (
+  SELECT
+    p.doc_name                                                        AS doc_id,
+    p.company                                                         AS company,
+    chunk.value:chunk_id::STRING                                      AS prep_chunk_id,
+    chunk.value:chunk_position::INT                                   AS chunk_position,
+    chunk.value:chunk_to_retrieve::STRING                             AS chunk_to_retrieve,
+    chunk.value:chunk_to_embed::STRING                                AS chunk_to_embed,
+    chunk.value:metadata                                              AS metadata,
+    chunk.value:metadata:company::STRING                              AS extracted_company,
+    chunk.value:metadata:document_type::STRING                        AS document_type,
+    chunk.value:metadata:fiscal_year::STRING                          AS fiscal_year,
+    ROW_NUMBER() OVER (
+      PARTITION BY p.doc_name
+      ORDER BY chunk.value:chunk_position::INT ASC
+    )                                                                 AS rn
+  FROM {PREPPED_DOCS_TABLE} p,
+  LATERAL variant_explode(p.prepped:document.contents) AS chunk
+  WHERE is_variant_null(p.prepped:error_status)
+    AND chunk.value:chunk_to_retrieve::STRING IS NOT NULL
+    AND length(trim(chunk.value:chunk_to_retrieve::STRING)) > 0
+)
+SELECT
+  CONCAT(doc_id, ':c', CAST(chunk_position AS STRING)) AS chunk_id,
+  prep_chunk_id,
+  doc_id,
+  company,
+  chunk_position,
+  chunk_position                                       AS chunk_index,
+  chunk_to_retrieve,
+  COALESCE(chunk_to_embed, chunk_to_retrieve)          AS chunk_to_embed,
+  chunk_to_retrieve                                    AS text,
+  metadata,
+  extracted_company,
+  document_type,
+  fiscal_year
+FROM exploded
+WHERE rn <= {MAX_PASSAGES_PER_DOC}
+"""
 )
 
-print(f"Materialized {len(passage_rows)} passages into {PASSAGES_TABLE}")
-display(spark.sql(f"SELECT company, COUNT(*) AS passages, ROUND(AVG(length(text))) AS avg_chars FROM {PASSAGES_TABLE} GROUP BY company ORDER BY company"))
+passage_cnt = spark.table(PASSAGES_TABLE).count()
+print(f"Materialized {passage_cnt} ai_prep_search() passages into {PASSAGES_TABLE}")
+display(
+    spark.sql(
+        f"""
+SELECT
+  company,
+  COUNT(*) AS passages,
+  ROUND(AVG(length(chunk_to_retrieve))) AS avg_retrieve_chars,
+  ROUND(AVG(length(chunk_to_embed))) AS avg_embed_chars,
+  FIRST(document_type) AS sample_doc_type,
+  FIRST(fiscal_year) AS sample_fiscal_year
+FROM {PASSAGES_TABLE}
+GROUP BY company
+ORDER BY company
+"""
+    )
+)
 
 # COMMAND ----------
 
@@ -182,13 +203,14 @@ from graph_pipeline import AI_EXTRACT_INSTRUCTIONS, get_ai_extract_schema_json
 schema_json = get_ai_extract_schema_json()
 
 # Use lit() to pass JSON schema and instructions safely without SQL quote-escaping issues.
+# Feed raw `chunk_to_retrieve` from ai_prep_search() to ai_extract (keep `chunk_to_embed` for vector search).
 extractions_df = (
     spark.table(PASSAGES_TABLE)
     .withColumn(
         "extracted",
         F.call_function(
             "ai_extract",
-            F.col("text"),
+            F.col("chunk_to_retrieve"),
             F.lit(schema_json),
             F.create_map(
                 F.lit("version"),
@@ -385,6 +407,20 @@ parse_err_cnt = spark.sql(
     f"SELECT COUNT(*) AS c FROM {RAW_PARSED_TABLE} WHERE NOT is_variant_null(parse_error)"
 ).first()["c"]
 assert parse_err_cnt == 0, f"Found {parse_err_cnt} PDF parse failure(s) in {RAW_PARSED_TABLE}"
+
+prep_err_cnt = spark.sql(
+    f"SELECT COUNT(*) AS c FROM {PREPPED_DOCS_TABLE} WHERE NOT is_variant_null(prepped:error_status)"
+).first()["c"]
+assert prep_err_cnt == 0, f"Found {prep_err_cnt} ai_prep_search() failure(s) in {PREPPED_DOCS_TABLE}"
+
+passage_cols = set(spark.table(PASSAGES_TABLE).columns)
+for required_col in ("chunk_id", "chunk_position", "chunk_to_retrieve", "chunk_to_embed", "metadata"):
+    assert required_col in passage_cols, f"Missing ai_prep_search() column '{required_col}' in {PASSAGES_TABLE}"
+
+empty_embed_cnt = spark.sql(
+    f"SELECT COUNT(*) AS c FROM {PASSAGES_TABLE} WHERE chunk_to_embed IS NULL OR length(trim(chunk_to_embed)) = 0"
+).first()["c"]
+assert empty_embed_cnt == 0, f"Found {empty_embed_cnt} passages with empty chunk_to_embed"
 
 companies_parsed = spark.sql(f"SELECT COUNT(DISTINCT company) AS c FROM {PASSAGES_TABLE}").first()["c"]
 assert companies_parsed >= 3, f"Expected passages for >=3 companies, found {companies_parsed}"

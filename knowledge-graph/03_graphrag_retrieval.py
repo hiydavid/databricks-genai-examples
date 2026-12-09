@@ -21,7 +21,7 @@
 
 dbutils.widgets.text("lakebase_endpoint", "", "Lakebase Endpoint Path (projects/.../endpoints/...)")
 dbutils.widgets.text("lakebase_database", "databricks_postgres", "Lakebase Postgres DB")
-dbutils.widgets.text("embedding_model", "databricks-gte-large-en", "Embeddings Model (1024d)")
+dbutils.widgets.text("embedding_model", "system.ai.gte-large-en", "Embeddings Model (1024d)")
 dbutils.widgets.text("chat_model", "system.ai.meta-llama-3-3-70b-instruct", "Unity Gateway Chat Model")
 dbutils.widgets.text("seed_k", "4", "Semantic Seed Nodes (seed_k)")
 dbutils.widgets.text("max_hops", "2", "Graph Expansion Hops (max_hops)")
@@ -176,11 +176,13 @@ def synthesize_answer(question: str, context: str, mode: str) -> str:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 2. Deterministic Graph Queries on Lakebase (`pg_trgm` Fuzzy Lookup + Shortest Path)
+# MAGIC ## 2. Deterministic Graph Queries on Lakebase (`pg_trgm` + `sql/graph_functions.sql`)
 # MAGIC
-# MAGIC Before running semantic GraphRAG, inspect how `pg_trgm` and a recursive CTE answer deterministic entity-linking and path-finding questions directly in Postgres.
+# MAGIC Before running semantic GraphRAG, inspect how `pg_trgm` and the reusable Postgres functions from `sql/graph_functions.sql` (`graph.neighbors()`, `graph.shortest_path()`, `graph.follow()`) answer deterministic entity-linking and path-finding questions in one line of SQL.
 
 # COMMAND ----------
+
+deterministic_checks = {"fuzzy_hits": 0, "neighbor_hits": 0, "shortest_path_checked": False}
 
 with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
     # 1) Fuzzy entity lookup via pg_trgm (word_similarity handles partial names & legal suffixes)
@@ -198,11 +200,24 @@ with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
         """,
         {"term": "Taiwan Semiconductor"},
     ).fetchall()
+    deterministic_checks["fuzzy_hits"] = len(fuzzy_matches)
     print("Fuzzy pg_trgm lookup for 'Taiwan Semiconductor':")
     for m in fuzzy_matches:
         print(f"  {m['node_id']} ({m['node_type']}): {m['name']} [score={m['match_score']}]")
 
-    # 2) Shortest path (up to 3 hops) between two Company nodes
+    # 2) Bounded k-hop neighborhood via graph.neighbors(node_id, max_hops)
+    if fuzzy_matches:
+        anchor = fuzzy_matches[0]
+        nbrs = conn.execute(
+            "SELECT node_id, node_type, name, hop, via_rel FROM graph.neighbors(%(nid)s, 2) LIMIT 10",
+            {"nid": anchor["node_id"]},
+        ).fetchall()
+        deterministic_checks["neighbor_hits"] = len(nbrs)
+        print(f"\ngraph.neighbors('{anchor['node_id']}', 2) -> {len(nbrs)} connected nodes:")
+        for n in nbrs:
+            print(f"  hop={n['hop']} via={n['via_rel']}: {n['name']} ({n['node_type']})")
+
+    # 3) Shortest path between two Company nodes via graph.shortest_path(src, dst, max_hops)
     company_nodes = conn.execute(
         """
         SELECT node_id, name
@@ -218,40 +233,22 @@ with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
     if len(company_nodes) == 2:
         src_node, dst_node = company_nodes[0], company_nodes[1]
         paths = conn.execute(
-            """
-            WITH RECURSIVE adj AS (
-                SELECT src_id AS from_id, dst_id AS next_id, rel FROM graph.edges WHERE rel <> 'SAME_AS'
-                UNION ALL
-                SELECT dst_id AS from_id, src_id AS next_id, rel FROM graph.edges WHERE rel <> 'SAME_AS'
-            ),
-            walk AS (
-                SELECT
-                    %(src_id)s::text AS node_id,
-                    0                AS hop,
-                    ARRAY[%(src_id)s::text] AS path_nodes,
-                    ARRAY[]::text[]  AS path_rels
-                UNION ALL
-                SELECT
-                    a.next_id,
-                    w.hop + 1,
-                    w.path_nodes || a.next_id,
-                    w.path_rels || a.rel
-                FROM walk w
-                JOIN adj a ON a.from_id = w.node_id
-                WHERE w.hop < 3
-                  AND NOT (a.next_id = ANY(w.path_nodes))
-            )
-            SELECT hop, path_nodes, path_rels
-            FROM walk
-            WHERE node_id = %(dst_id)s::text
-            ORDER BY hop
-            LIMIT 3
-            """,
+            "SELECT hop, path_nodes, path_rels FROM graph.shortest_path(%(src_id)s, %(dst_id)s, 4)",
             {"src_id": src_node["node_id"], "dst_id": dst_node["node_id"]},
         ).fetchall()
-        print(f"\nShortest paths between {src_node['name']} and {dst_node['name']}:")
+        deterministic_checks["shortest_path_checked"] = True
+        print(f"\ngraph.shortest_path('{src_node['node_id']}', '{dst_node['node_id']}', 4):")
         for p in paths:
             print(f"  hop={p['hop']} nodes={p['path_nodes']} via={p['path_rels']}")
+
+        # 4) Typed multi-step traversal via graph.follow(start_id, rels[])
+        followed = conn.execute(
+            "SELECT node_id, node_type, name, path FROM graph.follow(%(src_id)s, ARRAY['MANUFACTURED_BY', 'EXPOSED_TO_RISK'])",
+            {"src_id": src_node["node_id"]},
+        ).fetchall()
+        print(f"\ngraph.follow('{src_node['node_id']}', ['MANUFACTURED_BY', 'EXPOSED_TO_RISK']) -> {len(followed)} risk(s):")
+        for f in followed[:5]:
+            print(f"  {f['name']} ({f['node_type']}) via {f['path']}")
 
 # COMMAND ----------
 
@@ -370,6 +367,8 @@ dbutils.notebook.exit(
             "avg_flat_ms": avg_flat_ms,
             "avg_graph_ms": avg_graph_ms,
             "empty_seed_fallback_ok": bool(fb_triggered),
+            "fuzzy_hits": deterministic_checks["fuzzy_hits"],
+            "neighbor_hits": deterministic_checks["neighbor_hits"],
         }
     )
 )

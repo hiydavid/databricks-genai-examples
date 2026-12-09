@@ -13,35 +13,36 @@ Build an end-to-end **Knowledge Graph** and **GraphRAG** pipeline on Databricks 
 SEC EDGAR 10-K (NVDA, AMD, MSFT)
   └─> UC Volume PDFs (/Volumes/<catalog>/<schema>/<volume>/sec_10k/)
         └─> ai_parse_document(..., map('version', '2.0'))        -> kg_raw_parsed
-              └─> sentence-aware chunking                        -> kg_passages
+              └─> ai_prep_search(parsed, map('schema', ...))     -> kg_prepped_docs / kg_passages
                     └─> ai_extract(..., map('version', '2.1'))   -> kg_raw_mentions
                           └─> trigram entity resolution (SAME_AS)-> kg_gold_triplets / kg_nodes / kg_edges
-                                └─> Embeddings (1024d) + psycopg -> Lakebase Postgres (graph.*)
+                                └─> Embeddings (system.ai.gte-large-en) + psycopg -> Lakebase Postgres (graph.*)
                                       └─> pgvector seed + WITH RECURSIVE k-hop -> Unity Gateway Responses API
 ```
 
 ## Layout
 
 - `00_setup_and_ingest.py` — Widget configuration, idempotent Unity Catalog schema/volume setup, SEC EDGAR 10-K Item 1 & Item 1A ingestion into PDFs, and Lakebase Autoscaling connectivity check.
-- `01_extract_triplets.py` — Component 1: `ai_parse_document` v2.0, passage chunking, `ai_extract` v2.1 pinned-ontology extraction, trigram entity resolution, and Delta materialization.
-- `02_load_lakebase_graph.py` — Component 2a: 1024-d embeddings, Lakebase Autoscaling OAuth auth (`w.postgres`), schema DDL application, and idempotent upserts into `graph.nodes`, `graph.edges`, `graph.node_embeddings`, and `graph.chunks`.
-- `03_graphrag_retrieval.py` — Component 2b: hybrid GraphRAG retrieval (`sql/graphrag_retrieval.sql`), `pg_trgm` fuzzy entity lookup + shortest-path inspection, and Flat Vector RAG vs. GraphRAG synthesis via Unity Gateway Responses API.
+- `01_extract_triplets.py` — Component 1: `ai_parse_document` v2.0, `ai_prep_search()` semantic chunking + enrichment, `ai_extract` v2.1 pinned-ontology extraction, trigram entity resolution, and Delta materialization.
+- `02_load_lakebase_graph.py` — Component 2a: 1024-d embeddings (`system.ai.gte-large-en`), Lakebase Autoscaling OAuth auth (`w.postgres`), `sql/schema.sql` + `sql/graph_functions.sql` deployment, and idempotent upserts into `graph.nodes`, `graph.edges`, `graph.node_embeddings`, and `graph.chunks`.
+- `03_graphrag_retrieval.py` — Component 2b: hybrid GraphRAG retrieval (`sql/graphrag_retrieval.sql`), `pg_trgm` fuzzy entity lookup + `graph.neighbors()` / `graph.shortest_path()` / `graph.follow()`, and Flat Vector RAG vs. GraphRAG synthesis via Unity Gateway Responses API.
 - `sec_ingest.py` — Pure-Python SEC EDGAR HTML section extractor and `fpdf2` PDF renderer.
-- `graph_pipeline.py` — Pure-Python chunking, pinned `ai_extract` v2.1 schema, predicate filtering, trigram Jaccard + containment entity resolution, and FK-safe graph assembly.
+- `graph_pipeline.py` — Pure-Python chunking utilities, pinned `ai_extract` v2.1 schema, predicate filtering, trigram Jaccard + containment entity resolution, and FK-safe graph assembly.
 - `graph_retrieve.py` — Dependency-free in-memory twin of `sql/graphrag_retrieval.sql` for offline validation.
 - `sql/schema.sql` — Lakebase Postgres DDL (`vector`, `pg_trgm`, tables, HNSW/GIN/B-tree indexes).
+- `sql/graph_functions.sql` — Reusable Postgres graph helpers (`graph.edges_both`, `graph.neighbors()`, `graph.shortest_path()`, `graph.follow()`).
 - `sql/graphrag_retrieval.sql` — Parameterized `psycopg` 3 hybrid GraphRAG retrieval query.
 - `tests/` — Offline `pytest` validation suites for every phase (`test_phase1_setup.py` through `test_phase4_retrieval.py`).
 
 ## Prerequisites
 
-- **Compute:** **Serverless Notebook (Environment v3+, latest recommended)** or a classic cluster running **Databricks Runtime 17.3+** (required for `ai_parse_document` v2.0 and `VARIANT`; DBR 18.2+ recommended for best AI Functions performance). All notebooks use Unity Catalog tables, `/Volumes/...` paths, and pure Python/SQL APIs with no classic-only Spark dependencies.
+- **Compute:** **Serverless Notebook (Environment v3+, latest recommended)** or a classic cluster running **Databricks Runtime 18.2+** (required for `ai_prep_search()` Beta and `ai_parse_document` v2.0 with `VARIANT`). All notebooks use Unity Catalog tables, `/Volumes/...` paths, and pure Python/SQL APIs with no classic-only Spark dependencies.
 - **Unity Catalog** privileges: `USE CATALOG`, `CREATE SCHEMA` (if creating a new schema), `CREATE VOLUME`, and `CREATE TABLE` on your target `<catalog>.<schema>`.
 - **Outbound access to `data.sec.gov` / `www.sec.gov`** from the cluster running `00_setup_and_ingest.py` (SEC requires a descriptive `User-Agent` header set via the `sec_user_agent` widget).
 - **Lakebase Autoscaling project** (AWS/Azure GA, GCP Beta). Provisioned Lakebase (`databricks database` / `w.database`) is retired — always use Autoscaling (`databricks postgres` / `w.postgres`).
-- **Databricks model access:**
-  - An embeddings endpoint returning 1024-dimensional vectors (default: `databricks-gte-large-en`).
-  - A Unity Gateway hosted model service for answer synthesis (discover available `system.ai.*` services with `databricks ai-gateway list-model-services --parent schemas/system.ai --view BASIC`).
+- **Databricks model access (Unity Gateway `system.ai.*`):**
+  - **Embeddings (1024-d):** `system.ai.gte-large-en` (default; queried via `/ai-gateway/mlflow/v1/embeddings`).
+  - **Chat / synthesis:** `system.ai.meta-llama-3-3-70b-instruct` (discover available `system.ai.*` services with `databricks ai-gateway list-model-services --parent schemas/system.ai --view BASIC`).
 
 ### Create a Lakebase Autoscaling project (CLI)
 

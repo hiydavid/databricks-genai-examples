@@ -5,10 +5,10 @@
 # MAGIC
 # MAGIC This notebook takes the resolved Unity Catalog Delta tables (`kg_nodes`, `kg_edges`, `kg_passages`) produced in Notebook 01 and loads them into **Lakebase Autoscaling Postgres** (`graph.*`):
 # MAGIC
-# MAGIC 1. Computes **1024-dimensional embeddings** for every node (`embedding_text`) and passage chunk (`text`).
+# MAGIC 1. Computes **1024-dimensional embeddings** (`system.ai.gte-large-en` via Unity Gateway) for every node (`embedding_text`) and passage chunk (`chunk_to_embed` from `ai_prep_search()`).
 # MAGIC 2. Authenticates to Lakebase Autoscaling using `w.postgres.get_endpoint` + `w.postgres.generate_database_credential` (short-lived OAuth token, `sslmode="require"`).
-# MAGIC 3. Applies `sql/schema.sql` (`pgvector`, `pg_trgm`, `graph.nodes`, `graph.edges`, `graph.node_embeddings`, `graph.chunks`, and HNSW / GIN indexes).
-# MAGIC 4. Idempotently upserts all graph and chunk rows so reruns never duplicate data.
+# MAGIC 3. Applies `sql/schema.sql` (`pgvector`, `pg_trgm`, `graph.nodes`, `graph.edges`, `graph.node_embeddings`, `graph.chunks`, and HNSW / GIN indexes) and `sql/graph_functions.sql` (`graph.edges_both`, `graph.neighbors()`, `graph.shortest_path()`, `graph.follow()`).
+# MAGIC 4. Idempotently upserts all graph and chunk rows (storing `chunk_to_retrieve` for LLM context while indexing `chunk_to_embed` vectors) so reruns never duplicate data.
 # MAGIC
 # MAGIC > **Why direct `psycopg` upserts?** Lakebase Synced Tables map Unity Catalog `ARRAY` columns to Postgres `JSONB` (not `VECTOR(1024)`) and are read-only in Postgres. Direct upserts give native `pgvector` HNSW indexes and foreign-key integrity.
 
@@ -26,7 +26,7 @@ dbutils.widgets.text("catalog", "main", "Unity Catalog")
 dbutils.widgets.text("schema", "knowledge_graph", "Schema")
 dbutils.widgets.text("lakebase_endpoint", "", "Lakebase Endpoint Path (projects/.../endpoints/...)")
 dbutils.widgets.text("lakebase_database", "databricks_postgres", "Lakebase Postgres DB")
-dbutils.widgets.text("embedding_model", "databricks-gte-large-en", "Embeddings Model (1024d)")
+dbutils.widgets.text("embedding_model", "system.ai.gte-large-en", "Embeddings Model (1024d)")
 dbutils.widgets.text("embedding_dim", "1024", "Embedding Vector Dimension")
 dbutils.widgets.dropdown("reset_graph_tables", "false", ["false", "true"], "Truncate existing graph tables first?")
 
@@ -101,7 +101,12 @@ chunk_rows = spark.table(PASSAGES_TABLE).collect()
 print(f"Loaded from UC: {len(node_rows)} nodes, {len(edge_rows)} edges, {len(chunk_rows)} chunks")
 
 node_vectors = embed_texts([r["embedding_text"] for r in node_rows], EMBEDDING_MODEL)
-chunk_vectors = embed_texts([r["text"] for r in chunk_rows], EMBEDDING_MODEL)
+# Per Databricks ai_prep_search() docs: embed context-enriched `chunk_to_embed`, retrieve raw `chunk_to_retrieve`.
+chunk_embed_texts = [
+    (r["chunk_to_embed"] if "chunk_to_embed" in r.asDict() and r["chunk_to_embed"] else r["text"])
+    for r in chunk_rows
+]
+chunk_vectors = embed_texts(chunk_embed_texts, EMBEDDING_MODEL)
 
 node_pgvectors = [format_pgvector(v, expected_dim=EMBEDDING_DIM) for v in node_vectors]
 chunk_pgvectors = [format_pgvector(v, expected_dim=EMBEDDING_DIM) for v in chunk_vectors]
@@ -134,11 +139,38 @@ def connect_lakebase(endpoint_name: str, dbname: str) -> psycopg.Connection:
     )
 
 
-def apply_schema(conn: psycopg.Connection, schema_sql_path: Path) -> None:
-    """Apply sql/schema.sql statement-by-statement, tolerating pre-existing extensions (42501)."""
-    raw_sql = schema_sql_path.read_text(encoding="utf-8")
-    # Split cleanly on semicolons while ignoring comment-only blocks.
-    statements = [stmt.strip() for stmt in raw_sql.split(";") if stmt.strip()]
+def split_sql_statements(raw_sql: str) -> list[str]:
+    """Split a Postgres SQL script on semicolons while respecting $$ dollar-quoted bodies."""
+    statements: list[str] = []
+    buf: list[str] = []
+    in_dollar_quote = False
+    i = 0
+    n = len(raw_sql)
+    while i < n:
+        if raw_sql[i : i + 2] == "$$":
+            in_dollar_quote = not in_dollar_quote
+            buf.append("$$")
+            i += 2
+            continue
+        ch = raw_sql[i]
+        if ch == ";" and not in_dollar_quote:
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def apply_sql_file(conn: psycopg.Connection, sql_path: Path) -> None:
+    """Apply a Postgres SQL file statement-by-statement, tolerating pre-existing extensions (42501)."""
+    raw_sql = sql_path.read_text(encoding="utf-8")
+    statements = split_sql_statements(raw_sql)
     with conn.cursor() as cur:
         for stmt in statements:
             lines = [ln for ln in stmt.splitlines() if not ln.lstrip().startswith("--")]
@@ -156,11 +188,14 @@ def apply_schema(conn: psycopg.Connection, schema_sql_path: Path) -> None:
 
 
 schema_path = Path("sql/schema.sql")
+functions_path = Path("sql/graph_functions.sql")
 assert schema_path.is_file(), f"Cannot find {schema_path.resolve()} — run from the knowledge-graph/ folder"
+assert functions_path.is_file(), f"Cannot find {functions_path.resolve()} — run from the knowledge-graph/ folder"
 
 with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
-    apply_schema(conn, schema_path)
-    print(f"Applied {schema_path} successfully on {LAKEBASE_DATABASE}")
+    apply_sql_file(conn, schema_path)
+    apply_sql_file(conn, functions_path)
+    print(f"Applied {schema_path} and {functions_path} successfully on {LAKEBASE_DATABASE}")
 
 # COMMAND ----------
 
@@ -227,7 +262,14 @@ def upsert_graph_to_lakebase(
                 embedding   = EXCLUDED.embedding
             """,
             [
-                (r["chunk_id"], r["doc_id"], r["company"], int(r["chunk_index"]), r["text"], vec)
+                (
+                    r["chunk_id"],
+                    r["doc_id"],
+                    r["company"],
+                    int(r["chunk_index"]),
+                    r["chunk_to_retrieve"] if "chunk_to_retrieve" in r.asDict() and r["chunk_to_retrieve"] else r["text"],
+                    vec,
+                )
                 for r, vec in zip(chunks_data, chunk_vecs)
             ],
         )
@@ -295,6 +337,14 @@ with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
         """
     ).fetchall()
     assert len(trgm_hits) > 0, "pg_trgm similarity query returned no rows"
+
+    # Smoke-test reusable graph helper functions installed by sql/graph_functions.sql
+    sample_node_id = node_rows[0]["node_id"]
+    neighbor_hits = conn.execute(
+        "SELECT node_id, hop, via_rel FROM graph.neighbors(%s, 1) LIMIT 5",
+        (sample_node_id,),
+    ).fetchall()
+    assert neighbor_hits is not None, "graph.neighbors() failed"
 
     # Idempotency check: re-upserting the first node keeps count unchanged.
     upsert_graph_to_lakebase(
