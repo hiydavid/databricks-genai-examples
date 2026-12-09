@@ -50,8 +50,7 @@ class TestWorkspaceRunner(unittest.TestCase):
             task = payload["tasks"][0]
             self.assertIn("notebook_task", task)
             self.assertIn("base_parameters", task["notebook_task"])
-            if phase != 2:
-                self.assertEqual(payload["environments"][0]["spec"]["client"], "4")
+            self.assertEqual(payload["environments"][0]["spec"]["client"], "4")
 
     def test_save_run_results_writes_json_and_markdown_dashboard(self) -> None:
         record = {

@@ -49,6 +49,16 @@ class TestPhase3LakebaseLoad(unittest.TestCase):
         self.assertIn("USING hnsw (embedding vector_cosine_ops)", sql)
         self.assertIn("USING gin (name gin_trgm_ops)", sql)
 
+    def test_graph_functions_sql_contract_and_idempotency(self) -> None:
+        fn_path = KG_DIR / "sql" / "graph_functions.sql"
+        self.assertTrue(fn_path.is_file(), "Missing sql/graph_functions.sql")
+        sql = fn_path.read_text(encoding="utf-8")
+        for obj in ("graph.edges_both", "graph.neighbors", "graph.shortest_path", "graph.follow"):
+            self.assertIn(obj, sql)
+        self.assertIn("CREATE OR REPLACE VIEW graph.edges_both", sql)
+        self.assertEqual(len(re.findall(r"CREATE\s+OR\s+REPLACE\s+FUNCTION\s+graph\.", sql, re.IGNORECASE)), 3)
+        self.assertIn("NOT (e.dst_id = ANY(", sql)
+
     def test_notebook_02_syntax_markers_and_autoscaling_api(self) -> None:
         nb = KG_DIR / "02_load_lakebase_graph.py"
         text = nb.read_text(encoding="utf-8")
@@ -64,6 +74,9 @@ class TestPhase3LakebaseLoad(unittest.TestCase):
         self.assertIn('sslmode="require"', code_lines)
         self.assertNotIn("w.database", code_lines, "Must not use retired Provisioned w.database API")
         self.assertIn("ON CONFLICT", code_lines, "Expected idempotent upserts")
+        self.assertIn("system.ai.gte-large-en", code_lines)
+        self.assertIn("sql/graph_functions.sql", code_lines)
+        self.assertIn("chunk_to_embed", code_lines)
 
     def test_format_pgvector_validates_dimension_and_finiteness(self) -> None:
         literal = format_pgvector([0.1, -0.25, 0.5], expected_dim=3)

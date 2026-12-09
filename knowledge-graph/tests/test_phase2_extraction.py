@@ -62,9 +62,12 @@ class TestPhase2Extraction(unittest.TestCase):
         self.assertTrue(text.startswith("# Databricks notebook source"))
         self.assertGreaterEqual(text.count("# COMMAND ----------"), 5)
         self.assertIn("ai_parse_document", text)
+        self.assertIn("ai_prep_search", text)
+        self.assertIn("variant_explode", text)
+        self.assertIn("chunk_to_embed", text)
+        self.assertIn("chunk_to_retrieve", text)
         self.assertIn("ai_extract", text)
         self.assertIn("is_variant_null", text)
-        self.assertIn("document.elements", text)
 
     def test_ai_extract_schema_conforms_to_v21_contract(self) -> None:
         _assert_valid_ai_extract_schema(AI_EXTRACT_SCHEMA)

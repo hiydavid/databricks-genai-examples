@@ -59,7 +59,7 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 from databricks.sdk import WorkspaceClient
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 from graph_pipeline import format_pgvector
 from graph_retrieve import format_graph_context
@@ -154,7 +154,7 @@ def flat_vector_retrieve(
 
 
 def synthesize_answer(question: str, context: str, mode: str) -> str:
-    """Synthesize a grounded answer via Unity Gateway's unified Responses API."""
+    """Synthesize a grounded answer via Unity Gateway Responses API (with Chat Completions fallback)."""
     client = OpenAI(
         api_key=_get_databricks_token(),
         base_url=f"{WORKSPACE_URL}/ai-gateway/mlflow/v1",
@@ -166,12 +166,23 @@ def synthesize_answer(question: str, context: str, mode: str) -> str:
         f"Context:\n{context}\n\n"
         f"Question: {question}"
     )
-    response = client.responses.create(
-        model=CHAT_MODEL,
-        input=[{"role": "user", "content": prompt}],
-        max_output_tokens=450,
-    )
-    return (response.output_text or "").strip()
+    try:
+        response = client.responses.create(
+            model=CHAT_MODEL,
+            input=[{"role": "user", "content": prompt}],
+            max_output_tokens=450,
+        )
+        return (response.output_text or "").strip()
+    except BadRequestError as exc:
+        if 'unknown field "input"' not in str(exc):
+            raise
+        # Some legacy models (e.g., meta-llama-3-3-70b-instruct) only expose Chat Completions.
+        completion = client.chat.completions.create(
+            model=CHAT_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=450,
+        )
+        return (completion.choices[0].message.content or "").strip()
 
 # COMMAND ----------
 

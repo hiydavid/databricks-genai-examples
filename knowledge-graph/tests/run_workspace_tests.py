@@ -150,18 +150,17 @@ def build_submit_payload(
         "tags": {"aidevkit_project": "ai-dev-kit", "example": "knowledge-graph"},
         "tasks": [task],
     }
+    env_key = f"kg_phase_{phase}_env"
+    env_spec: dict = {"client": "4"}
     if spec["dependencies"]:
-        env_key = f"kg_phase_{phase}_env"
-        task["environment_key"] = env_key
-        payload["environments"] = [
-            {
-                "environment_key": env_key,
-                "spec": {
-                    "client": "4",
-                    "dependencies": spec["dependencies"],
-                },
-            }
-        ]
+        env_spec["dependencies"] = spec["dependencies"]
+    task["environment_key"] = env_key
+    payload["environments"] = [
+        {
+            "environment_key": env_key,
+            "spec": env_spec,
+        }
+    ]
     return payload
 
 
@@ -201,6 +200,7 @@ def run_preflight(profile: str, cfg: dict[str, str]) -> dict:
         }
 
     # Check Unity Gateway chat model service
+    service_names: set[str] = set()
     try:
         ms_resp = run_cli(
             ["ai-gateway", "list-model-services", "--parent", "schemas/system.ai", "--view", "BASIC"],
@@ -219,7 +219,7 @@ def run_preflight(profile: str, cfg: dict[str, str]) -> dict:
     emb = cfg["embedding_model"]
     if len(emb.split(".")) == 3:
         checks["embedding_model"] = {
-            "ok": checks.get("chat_model", {}).get("ok", False) or emb in service_names,
+            "ok": emb in service_names,
             "model": emb,
         }
     else:
@@ -243,6 +243,7 @@ def sync_workspace_folder(profile: str, workspace_dir: str) -> None:
             "graph_pipeline.py",
             "graph_retrieve.py",
             "sql/schema.sql",
+            "sql/graph_functions.sql",
             "sql/graphrag_retrieval.sql",
         ]:
             src = KG_DIR / rel
@@ -409,7 +410,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--volume", default="raw_docs", help="Unity Catalog volume")
     parser.add_argument("--lakebase-endpoint", default="", help="Lakebase Autoscaling endpoint resource path")
     parser.add_argument("--lakebase-database", default="databricks_postgres", help="Lakebase Postgres DB name")
-    parser.add_argument("--embedding-model", default="databricks-gte-large-en", help="1024d embeddings model")
+    parser.add_argument("--embedding-model", default="system.ai.gte-large-en", help="1024d embeddings model")
     parser.add_argument("--chat-model", default="system.ai.meta-llama-3-3-70b-instruct", help="Unity Gateway chat model")
     parser.add_argument(
         "--sec-user-agent",
