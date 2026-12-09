@@ -72,7 +72,7 @@ All `.py` files are Databricks notebook sources — upload them to the workspace
 1. If you cloned the full `databricks-genai-examples` repo, change into this example's directory first (the upload step imports from the current directory):
 
    ```bash
-   cd databricks-genai-examples/aibi/genie-optimization-workflow
+   cd databricks-genai-examples/genie/genie-optimization-workflow
    ```
 
 2. Upload the notebooks to a workspace directory (as notebooks, not raw files). Include the `notebooks/` and `prompts/` folders — the prompt `.md` files become plain Workspace files that the deploy notebook reads directly:

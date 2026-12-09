@@ -76,7 +76,7 @@ Save the Power BI report as a template (*File → Export → Power BI template*)
 1. If you cloned the full `databricks-genai-examples` repo, change into this example's directory first:
 
    ```bash
-   cd databricks-genai-examples/aibi/genie-pbi-import-workflow
+   cd databricks-genai-examples/genie/genie-pbi-import-workflow
    ```
 
 2. Upload the example to a workspace directory. Include `notebooks/` and `prompts/` — the prompt `.md` files become plain Workspace files that the deploy notebook reads directly:

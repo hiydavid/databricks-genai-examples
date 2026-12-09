@@ -22,6 +22,7 @@ For Databricks skills and coding-assistant setup, see the [Databricks AI Dev Kit
 - [Evaluation](#evaluation)
 - [Feature engineering](#feature-engineering)
 - [Fine-tuning and prompt optimization](#fine-tuning-and-prompt-optimization)
+- [Knowledge graph](#knowledge-graph)
 - [Agent memory](#agent-memory)
 - [Model serving](#model-serving)
 - [Vector Search](#vector-search)
@@ -46,11 +47,11 @@ For Databricks skills and coding-assistant setup, see the [Databricks AI Dev Kit
 
 | Example | What it covers |
 | --- | --- |
-| [Genie optimization workflow](aibi/genie-optimization-workflow/) | Snapshot a space, validate benchmarks, measure baseline accuracy, optimize with Genie Code tasks, and record an audit trail; requires the Genie Code Job Task preview. |
-| [Genie latency guide](aibi/genie-latency-guide/) | Diagnose query-generation and execution latency using API timing, MLflow tracing, and tuning guidance. |
-| [Genie demo data](aibi/genie-demo-data/) | Generate synthetic banking, talent advisory, healthcare, retail, SaaS, and wind turbine datasets, with benchmark loaders. |
-| [Genie query caching](aibi/genie-query-caching/) | Explore Lakebase + pgvector, Vector Search, and hybrid caching strategies. **WIP; not ready for use.** |
-| [Genie space migration](aibi/genie-migration/) | **Deprecated.** The README points to a replacement; the original implementation is retained under `archive/`. |
+| [Genie optimization workflow](genie/genie-optimization-workflow/) | Snapshot a space, validate benchmarks, measure baseline accuracy, optimize with Genie Code tasks, and record an audit trail; requires the Genie Code Job Task preview. |
+| [Genie latency guide](genie/genie-latency-guide/) | Diagnose query-generation and execution latency using API timing, MLflow tracing, and tuning guidance. |
+| [Genie demo data](genie/genie-demo-data/) | Generate synthetic banking, talent advisory, healthcare, retail, SaaS, and wind turbine datasets, with benchmark loaders. |
+| [Genie query caching](genie/genie-query-caching/) | Explore Lakebase + pgvector, Vector Search, and hybrid caching strategies. **WIP; not ready for use.** |
+| [Genie space migration](genie/genie-migration/) | **Deprecated.** The README points to a replacement; the original implementation is retained under `archive/`. |
 
 ### Batch inference and document processing
 
@@ -87,6 +88,12 @@ For Databricks skills and coding-assistant setup, see the [Databricks AI Dev Kit
 | --- | --- |
 | [Structured extraction with LLMs](fine-tuning/structured-extraction-with-llm/00_introduction.ipynb) | Extract fields from lease agreements, generate synthetic training data, fine-tune a model, and compare results. |
 | [Prompt optimization with GEPA](fine-tuning/prompt-optimization/) | Establish a structured-extraction baseline, optimize prompts with MLflow's GEPA optimizer, and evaluate the optimized prompt. |
+
+### Knowledge graph
+
+| Example | What it covers |
+| --- | --- |
+| [Knowledge Graph & GraphRAG with AI Functions and Lakebase](knowledge-graph/) | Parse SEC 10-K filings with `ai_parse_document` and `ai_extract`, resolve entities into Unity Catalog Delta tables, load embeddings and edges into Lakebase Autoscaling Postgres, and compare flat vector RAG against hybrid `pgvector` + `WITH RECURSIVE` GraphRAG. |
 
 ### Agent memory
 

@@ -5,7 +5,7 @@
 This repository is a **collection of isolated Databricks examples** (not a single cohesive application/library).
 Treat each example folder as standalone “customer-ready reference code”.
 
-Top-level folders are thematic buckets (examples inside them are still independent), e.g.: `agents/`, `aibi/`, `batch-inference/`, `context-engineering/`, `evals/`, `fine-tuning/`, `model-serving/`, `traditional-ml/`, `vector-search/`
+Top-level folders are thematic buckets (examples inside them are still independent), e.g.: `agents/`, `batch-inference/`, `context-engineering/`, `evals/`, `fine-tuning/`, `genie/`, `model-serving/`, `traditional-ml/`, `vector-search/`
 
 ## Scope rules (most important)
 
