@@ -411,7 +411,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lakebase-endpoint", default="", help="Lakebase Autoscaling endpoint resource path")
     parser.add_argument("--lakebase-database", default="databricks_postgres", help="Lakebase Postgres DB name")
     parser.add_argument("--embedding-model", default="system.ai.gte-large-en", help="1024d embeddings model")
-    parser.add_argument("--chat-model", default="system.ai.meta-llama-3-3-70b-instruct", help="Unity Gateway chat model")
+    parser.add_argument("--chat-model", default="system.ai.claude-sonnet-4-6", help="Unity Gateway chat model")
     parser.add_argument(
         "--sec-user-agent",
         default="DatabricksGenAIExample contact@example.com",

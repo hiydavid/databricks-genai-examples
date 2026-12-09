@@ -193,7 +193,7 @@ ORDER BY company
 # MAGIC - **Pinned `enum` vocabulary** — constraining both `entity_type` and `predicate` prevents predicate explosion (`IS_LOCATED_IN`, `OPERATES_IN_REGION`, etc.) that fragments graph traversal downstream.
 # MAGIC - **Built-in confidence scores** — `enableConfidenceScores => 'true'` attaches per-field `confidence_score` alongside `:value` on every extracted scalar leaf.
 # MAGIC
-# MAGIC > **Alternative (`ai_query`):** If you need a specific Unity Gateway hosted model service (e.g., `system.ai.meta-llama-3-3-70b-instruct`), you can swap `ai_extract` for `ai_query('system.ai.<model>', prompt, responseFormat => '{"type":"json_schema",...}', failOnError => false)` and inspect `ai_response.errorMessage IS NULL`.
+# MAGIC > **Alternative (`ai_query`):** If you need a specific Unity Gateway hosted model service (e.g., `system.ai.claude-sonnet-4-6`), you can swap `ai_extract` for `ai_query('system.ai.<model>', prompt, responseFormat => '{"type":"json_schema",...}', failOnError => false)` and inspect `ai_response.errorMessage IS NULL`.
 
 # COMMAND ----------
 

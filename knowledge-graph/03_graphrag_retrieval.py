@@ -22,7 +22,7 @@
 dbutils.widgets.text("lakebase_endpoint", "", "Lakebase Endpoint Path (projects/.../endpoints/...)")
 dbutils.widgets.text("lakebase_database", "databricks_postgres", "Lakebase Postgres DB")
 dbutils.widgets.text("embedding_model", "system.ai.gte-large-en", "Embeddings Model (1024d)")
-dbutils.widgets.text("chat_model", "system.ai.meta-llama-3-3-70b-instruct", "Unity Gateway Chat Model")
+dbutils.widgets.text("chat_model", "system.ai.claude-sonnet-4-6", "Unity Gateway Chat Model")
 dbutils.widgets.text("seed_k", "4", "Semantic Seed Nodes (seed_k)")
 dbutils.widgets.text("max_hops", "2", "Graph Expansion Hops (max_hops)")
 dbutils.widgets.text("seed_floor", "-1.0", "Min Cosine Similarity Floor (-1.0 = keep all)")
@@ -153,6 +153,9 @@ def flat_vector_retrieve(
     return rows, latency_ms
 
 
+synthesis_apis_used: set[str] = set()
+
+
 def synthesize_answer(question: str, context: str, mode: str) -> str:
     """Synthesize a grounded answer via Unity Gateway Responses API (with Chat Completions fallback)."""
     client = OpenAI(
@@ -172,16 +175,18 @@ def synthesize_answer(question: str, context: str, mode: str) -> str:
             input=[{"role": "user", "content": prompt}],
             max_output_tokens=450,
         )
+        synthesis_apis_used.add("responses")
         return (response.output_text or "").strip()
     except BadRequestError as exc:
         if 'unknown field "input"' not in str(exc):
             raise
-        # Some legacy models (e.g., meta-llama-3-3-70b-instruct) only expose Chat Completions.
+        # Some legacy models only expose Chat Completions.
         completion = client.chat.completions.create(
             model=CHAT_MODEL,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=450,
         )
+        synthesis_apis_used.add("chat.completions")
         return (completion.choices[0].message.content or "").strip()
 
 # COMMAND ----------
@@ -380,6 +385,8 @@ dbutils.notebook.exit(
             "empty_seed_fallback_ok": bool(fb_triggered),
             "fuzzy_hits": deterministic_checks["fuzzy_hits"],
             "neighbor_hits": deterministic_checks["neighbor_hits"],
+            "chat_model": CHAT_MODEL,
+            "synthesis_api": ",".join(sorted(synthesis_apis_used)),
         }
     )
 )

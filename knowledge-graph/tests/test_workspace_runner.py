@@ -30,8 +30,8 @@ class TestWorkspaceRunner(unittest.TestCase):
             "volume": "raw_docs",
             "lakebase_endpoint": "projects/demo/branches/test/endpoints/primary",
             "lakebase_database": "databricks_postgres",
-            "embedding_model": "databricks-gte-large-en",
-            "chat_model": "system.ai.meta-llama-3-3-70b-instruct",
+            "embedding_model": "system.ai.gte-large-en",
+            "chat_model": "system.ai.claude-sonnet-4-6",
             "sec_user_agent": "DatabricksGenAIExample contact@example.com",
             "max_chars_per_section": "9000",
             "max_passages_per_doc": "15",
@@ -62,8 +62,8 @@ class TestWorkspaceRunner(unittest.TestCase):
                 "schema": "kg_test",
                 "volume": "raw_docs",
                 "lakebase_endpoint": "projects/demo/branches/test/endpoints/primary",
-                "embedding_model": "databricks-gte-large-en",
-                "chat_model": "system.ai.meta-llama-3-3-70b-instruct",
+                "embedding_model": "system.ai.gte-large-en",
+                "chat_model": "system.ai.claude-sonnet-4-6",
             },
             "results": [
                 {

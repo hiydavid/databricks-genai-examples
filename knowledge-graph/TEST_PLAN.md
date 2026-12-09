@@ -12,7 +12,7 @@ Before running Phase 1 on a Databricks workspace (configured with `--profile gen
 4. **Lakebase Autoscaling target:** Create a fresh Lakebase Autoscaling project (`kg-graphrag-test`) or a dedicated TTL test branch on an existing project, then capture the endpoint path (`projects/<PROJECT_ID>/branches/<BRANCH_ID>/endpoints/<ENDPOINT_ID>`).
 5. **Unity Gateway Model Services (`system.ai.*`):** Verify both models appear in `databricks ai-gateway list-model-services --parent schemas/system.ai --view BASIC --profile <PROFILE>` and that your user has `EXECUTE`:
    - **Embeddings model (1024-d):** `system.ai.gte-large-en` (queried via Unity Gateway `/ai-gateway/mlflow/v1/embeddings`).
-   - **Chat / synthesis model:** `system.ai.meta-llama-3-3-70b-instruct` (queried via Unity Gateway `/ai-gateway/mlflow/v1/responses`).
+   - **Chat / synthesis model:** `system.ai.claude-sonnet-4-6` (queried via Unity Gateway `/ai-gateway/mlflow/v1/responses`).
 6. **Offline baseline green:** Run `python3 -m unittest discover -s knowledge-graph/tests -v` locally before submitting workspace compute.
 
 Run automated pre-flight checks (no compute billed):
@@ -23,7 +23,7 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
   --catalog genie_workbench_dev_catalog \
   --schema knowledge_graph_test \
   --embedding-model system.ai.gte-large-en \
-  --chat-model system.ai.meta-llama-3-3-70b-instruct \
+  --chat-model system.ai.claude-sonnet-4-6 \
   --lakebase-endpoint projects/kg-graphrag-test/branches/production/endpoints/primary \
   --preflight
 ```
@@ -122,7 +122,7 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
 | `P4-02` | Reusable graph functions (`sql/graph_functions.sql`) | `graph.neighbors()`, `graph.shortest_path()`, and `graph.follow()` execute cleanly on Lakebase without cycles. |
 | `P4-03` | Hybrid GraphRAG retrieval (`sql/graphrag_retrieval.sql`) | All 3 multi-hop questions return both `hop=0` semantic seeds AND `hop>=1` expanded neighbors plus connecting `connected_edges` with evidence snippets. |
 | `P4-04` | Empty-seed fallback guard | Calling `graphrag_retrieve(..., seed_floor=0.999)` triggers automatic fallback to `seed_floor=-1.0` and returns non-empty context instead of synthesizing from nothing. |
-| `P4-05` | Unity Gateway Responses API synthesis | Both Flat Vector RAG (passing `chunk_to_retrieve` to the LLM) and Lakebase GraphRAG synthesize non-empty grounded answers via `/ai-gateway/mlflow/v1/responses` (`system.ai.meta-llama-3-3-70b-instruct`). |
+| `P4-05` | Unity Gateway Responses API synthesis | Both Flat Vector RAG (passing `chunk_to_retrieve` to the LLM) and Lakebase GraphRAG synthesize non-empty grounded answers via `/ai-gateway/mlflow/v1/responses` (`system.ai.claude-sonnet-4-6`). |
 | `P4-06` | Qualitative & latency comparison | Latency (ms) logged for both modes; GraphRAG answers surface cross-filing entities/risks (e.g., shared foundry + Taiwan/export risk) missed or fragmented in Flat Vector RAG chunks. |
 
 ---
@@ -145,7 +145,7 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
   --catalog genie_workbench_dev_catalog \
   --schema knowledge_graph_test \
   --embedding-model system.ai.gte-large-en \
-  --chat-model system.ai.meta-llama-3-3-70b-instruct \
+  --chat-model system.ai.claude-sonnet-4-6 \
   --lakebase-endpoint projects/kg-graphrag-test/branches/production/endpoints/primary \
   --sync --phase 1
 ```

@@ -42,7 +42,7 @@ SEC EDGAR 10-K (NVDA, AMD, MSFT)
 - **Lakebase Autoscaling project** (AWS/Azure GA, GCP Beta). Provisioned Lakebase (`databricks database` / `w.database`) is retired — always use Autoscaling (`databricks postgres` / `w.postgres`).
 - **Databricks model access (Unity Gateway `system.ai.*`):**
   - **Embeddings (1024-d):** `system.ai.gte-large-en` (default; queried via `/ai-gateway/mlflow/v1/embeddings`).
-  - **Chat / synthesis:** `system.ai.meta-llama-3-3-70b-instruct` (discover available `system.ai.*` services with `databricks ai-gateway list-model-services --parent schemas/system.ai --view BASIC`).
+  - **Chat / synthesis:** `system.ai.claude-sonnet-4-6` (discover available `system.ai.*` services with `databricks ai-gateway list-model-services --parent schemas/system.ai --view BASIC`).
 
 ### Create a Lakebase Autoscaling project (CLI)
 
