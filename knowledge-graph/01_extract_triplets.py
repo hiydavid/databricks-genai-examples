@@ -7,7 +7,7 @@
 # MAGIC
 # MAGIC 1. **Parse PDFs** using `ai_parse_document(content, MAP('version', '2.0', ...))` -> `kg_raw_parsed`.
 # MAGIC 2. **Semantic chunking & context enrichment** using `ai_prep_search(parsed, MAP('schema', ...))` (requires DBR 18.2+ / Serverless env v3+) -> `kg_prepped_docs` & `kg_passages` (`chunk_to_retrieve` for extraction/LLM context, `chunk_to_embed` for vector indexing).
-# MAGIC 3. **Extract entities & relations (triplets)** using task-specific `ai_extract(..., MAP('version', '2.1', 'mode', 'precision', 'enableConfidenceScores', 'true', ...))` with a pinned `enum` ontology -> `kg_raw_extractions` & `kg_raw_mentions`.
+# MAGIC 3. **Extract entities & relations (triplets)** using task-specific `ai_extract(..., MAP('version', '2.1', 'enableCitations', 'true', 'enableConfidenceScores', 'true', ...))` with a pinned `enum` ontology -> `kg_raw_extractions` & `kg_raw_mentions`. Standard mode is the cost-conscious default for short chunks; select precision mode for unusually complex extraction.
 # MAGIC 4. **Resolve entity aliases** across filings (e.g., `TSMC` / `Taiwan Semiconductor Manufacturing Company Limited`, `AMD` / `Advanced Micro Devices, Inc.`) using trigram Jaccard + containment + acronym union-find, emitting auditable `SAME_AS` edges -> `kg_gold_triplets`, `kg_nodes`, and `kg_edges`.
 # MAGIC
 # MAGIC **Cost & performance discipline:** Every AI Function stage runs **once** and persists to a Delta table so downstream steps never re-invoke model inference.
@@ -18,11 +18,15 @@ dbutils.widgets.text("catalog", "main", "Unity Catalog")
 dbutils.widgets.text("schema", "knowledge_graph", "Schema")
 dbutils.widgets.text("volume", "raw_docs", "UC Volume for PDFs")
 dbutils.widgets.text("max_passages_per_doc", "15", "Max passages per 10-K (cost guard)")
+dbutils.widgets.dropdown("extraction_mode", "standard", ["standard", "precision"], "AI extraction mode")
 
 CATALOG = dbutils.widgets.get("catalog").strip()
 SCHEMA = dbutils.widgets.get("schema").strip()
 VOLUME = dbutils.widgets.get("volume").strip()
 MAX_PASSAGES_PER_DOC = int(dbutils.widgets.get("max_passages_per_doc") or "15")
+EXTRACTION_MODE = dbutils.widgets.get("extraction_mode").strip().lower() or "standard"
+if EXTRACTION_MODE not in {"standard", "precision"}:
+    raise ValueError("extraction_mode must be 'standard' or 'precision'")
 
 PDF_DIR = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}/sec_10k"
 RAW_PARSED_TABLE = f"{CATALOG}.{SCHEMA}.kg_raw_parsed"
@@ -37,6 +41,7 @@ EDGES_TABLE = f"{CATALOG}.{SCHEMA}.kg_edges"
 print(f"Source PDFs:         {PDF_DIR}")
 print(f"Gold Triplets Table: {GOLD_TRIPLETS_TABLE}")
 print(f"Nodes / Edges:       {NODES_TABLE} / {EDGES_TABLE}")
+print(f"Extraction Mode:     {EXTRACTION_MODE} (citations enabled)")
 
 # COMMAND ----------
 
@@ -201,6 +206,18 @@ from pyspark.sql import functions as F
 from graph_pipeline import AI_EXTRACT_INSTRUCTIONS, get_ai_extract_schema_json
 
 schema_json = get_ai_extract_schema_json()
+extract_options = [
+    F.lit("version"),
+    F.lit("2.1"),
+    F.lit("enableCitations"),
+    F.lit("true"),
+    F.lit("enableConfidenceScores"),
+    F.lit("true"),
+    F.lit("instructions"),
+    F.lit(AI_EXTRACT_INSTRUCTIONS),
+]
+if EXTRACTION_MODE == "precision":
+    extract_options.extend([F.lit("mode"), F.lit("precision")])
 
 # Use lit() to pass JSON schema and instructions safely without SQL quote-escaping issues.
 # Feed raw `chunk_to_retrieve` from ai_prep_search() to ai_extract (keep `chunk_to_embed` for vector search).
@@ -212,16 +229,7 @@ extractions_df = (
             "ai_extract",
             F.col("chunk_to_retrieve"),
             F.lit(schema_json),
-            F.create_map(
-                F.lit("version"),
-                F.lit("2.1"),
-                F.lit("mode"),
-                F.lit("precision"),
-                F.lit("enableConfidenceScores"),
-                F.lit("true"),
-                F.lit("instructions"),
-                F.lit(AI_EXTRACT_INSTRUCTIONS),
-            ),
+            F.create_map(*extract_options),
         ),
     )
     .selectExpr(
@@ -237,7 +245,7 @@ extractions_df.write.format("delta").mode("overwrite").option("overwriteSchema",
     RAW_EXTRACTIONS_TABLE
 )
 
-# Explode v2.1 VARIANT output: every scalar leaf carries {value, confidence_score}.
+# Explode v2.1 VARIANT output: every scalar leaf carries value, confidence, and citation IDs.
 spark.sql(
     f"""
 CREATE OR REPLACE TABLE {RAW_MENTIONS_TABLE} AS
@@ -246,6 +254,7 @@ WITH valid_rows AS (
     chunk_id,
     doc_id,
     company,
+    extracted:metadata:citations AS citations,
     variant_get(extracted, '$.response.triplets', 'ARRAY<VARIANT>') AS triplets
   FROM {RAW_EXTRACTIONS_TABLE}
   WHERE is_variant_null(extract_error)
@@ -260,6 +269,8 @@ SELECT
   t:object:value::STRING                        AS object,
   t:object_type:value::STRING                   AS object_type,
   t:evidence:value::STRING                      AS evidence,
+  to_json(t:evidence:citation_ids)              AS citation_ids_json,
+  to_json(citations)                            AS citations_json,
   COALESCE(
     t:predicate:confidence_score::DOUBLE,
     (t:subject:confidence_score::DOUBLE + t:object:confidence_score::DOUBLE) / 2.0
@@ -302,6 +313,13 @@ from graph_pipeline import (
     build_gold_triplets,
     resolve_entities,
 )
+import json
+
+
+def cited_spans(row) -> list[dict]:
+    citation_ids = {str(value) for value in json.loads(row["citation_ids_json"] or "[]")}
+    citations = json.loads(row["citations_json"] or "[]")
+    return [citation for citation in citations if str(citation.get("id")) in citation_ids]
 
 raw_rows = spark.table(RAW_MENTIONS_TABLE).collect()
 mentions = [
@@ -314,6 +332,8 @@ mentions = [
         confidence=r["confidence"],
         evidence=r["evidence"] or "",
         chunk_id=r["chunk_id"],
+        doc_id=r["doc_id"],
+        citations=cited_spans(r),
     )
     for r in raw_rows
 ]
@@ -341,6 +361,8 @@ GOLD_TRIPLETS_SCHEMA = T.StructType(
         T.StructField("source_agent", T.StringType(), False),
         T.StructField("evidence", T.StringType(), True),
         T.StructField("source_chunk_id", T.StringType(), True),
+        T.StructField("mention_count", T.IntegerType(), False),
+        T.StructField("provenance_json", T.StringType(), False),
     ]
 )
 

@@ -95,7 +95,11 @@ subgraph_edges AS (
         e.rel,
         e.dst_id,
         dn.name                AS dst_name,
-        e.props ->> 'evidence' AS evidence
+        e.props ->> 'evidence' AS evidence,
+        COALESCE(e.props -> 'evidences', '[]'::jsonb) AS evidences,
+        COALESCE(e.props -> 'provenance', '[]'::jsonb) AS provenance,
+        COALESCE((e.props ->> 'mention_count')::int, 1) AS mention_count,
+        COALESCE((e.props ->> 'max_confidence')::float8, (e.props ->> 'confidence')::float8) AS max_confidence
     FROM graph.edges e
     JOIN top_nodes sn ON sn.node_id = e.src_id
     JOIN top_nodes dn ON dn.node_id = e.dst_id
@@ -118,7 +122,11 @@ SELECT
                     'rel',      se.rel,
                     'dst_id',   se.dst_id,
                     'dst_name', se.dst_name,
-                    'evidence', se.evidence
+                    'evidence', se.evidence,
+                    'evidences', se.evidences,
+                    'provenance', se.provenance,
+                    'mention_count', se.mention_count,
+                    'max_confidence', se.max_confidence
                 )
                 ORDER BY se.rel, se.src_id, se.dst_id
             )

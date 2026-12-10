@@ -24,7 +24,7 @@ SEC EDGAR 10-K (NVDA, AMD, MSFT)
 
 - `00_setup_and_ingest.py` — Widget configuration, idempotent Unity Catalog schema/volume setup, SEC EDGAR 10-K Item 1 & Item 1A ingestion into PDFs, and Lakebase Autoscaling connectivity check.
 - `01_extract_triplets.py` — Component 1: `ai_parse_document` v2.0, `ai_prep_search()` semantic chunking + enrichment, `ai_extract` v2.1 pinned-ontology extraction, trigram entity resolution, and Delta materialization.
-- `02_load_lakebase_graph.py` — Component 2a: 1024-d embeddings (`system.ai.gte-large-en`), Lakebase Autoscaling OAuth auth (`w.postgres`), `sql/schema.sql` + `sql/graph_functions.sql` deployment, and idempotent upserts into `graph.nodes`, `graph.edges`, `graph.node_embeddings`, and `graph.chunks`.
+- `02_load_lakebase_graph.py` — Component 2a: configurable-dimension embeddings (1024-d `system.ai.gte-large-en` by default), Lakebase Autoscaling OAuth auth (`w.postgres`), templated `sql/schema.sql` + `sql/graph_functions.sql` deployment, and snapshot synchronization into `graph.nodes`, `graph.edges`, `graph.node_embeddings`, and `graph.chunks`.
 - `03_graphrag_retrieval.py` — Component 2b: hybrid GraphRAG retrieval (`sql/graphrag_retrieval.sql`), `pg_trgm` fuzzy entity lookup + `graph.neighbors()` / `graph.shortest_path()` / `graph.follow()`, and Flat Vector RAG vs. GraphRAG synthesis via Unity Gateway Responses API.
 - `sec_ingest.py` — Pure-Python SEC EDGAR HTML section extractor and `fpdf2` PDF renderer.
 - `graph_pipeline.py` — Pure-Python chunking utilities, pinned `ai_extract` v2.1 schema, predicate filtering, trigram Jaccard + containment entity resolution, and FK-safe graph assembly.
@@ -59,17 +59,17 @@ databricks postgres list-endpoints projects/kg-graphrag/branches/production --pr
 # Example output name: projects/kg-graphrag/branches/production/endpoints/primary
 ```
 
-> **Why `psycopg` upserts instead of Lakebase Synced Tables?** Lakebase Synced Tables map Unity Catalog `ARRAY` columns to Postgres `JSONB` (not `VECTOR(1024)`), and synced tables are read-only in Postgres. Loading `graph.nodes`, `graph.edges`, `graph.node_embeddings`, and `graph.chunks` via `psycopg` 3 gives full `pgvector` HNSW support and FK integrity. If you want read-only UC-to-Postgres sync for non-vector tables (`kg_nodes` / `kg_edges`) in production, use `databricks postgres create-synced-table` (do not use the deprecated `synced_database_tables` bundle resource).
+> **Why `psycopg` synchronization instead of Lakebase Synced Tables?** Lakebase Synced Tables map Unity Catalog `ARRAY` columns to Postgres `JSONB` rather than a dimensioned `VECTOR`, and synced tables are read-only in Postgres. Loading through `psycopg` 3 gives native `pgvector` HNSW indexes, FK integrity, and exact snapshot reconciliation. The configured dimension must be `1–2000`; changing it on an existing schema requires `reset_graph_tables=true` so the vector tables can be recreated.
 
 ## How to run
 
 ### 1. Run in a Databricks Workspace
 
-Import or sync this folder into Databricks Repos / Workspace, attach a DBR 17.3+ cluster (or serverless notebook environment), and run the notebooks in order:
+Import or sync this folder into Databricks Repos / Workspace, attach a DBR 18.2+ cluster (or Serverless Notebook environment v3+), and run the notebooks in order:
 
 1. `00_setup_and_ingest.py` — Set `catalog`, `schema`, `volume`, `sec_user_agent`, and `lakebase_endpoint` widgets, then run all cells.
-2. `01_extract_triplets.py` — Parses PDFs with `ai_parse_document` v2.0, extracts triplets with `ai_extract` v2.1, resolves entities, and materializes UC Delta tables.
-3. `02_load_lakebase_graph.py` — Computes 1024-d embeddings, applies `sql/schema.sql`, and upserts the graph + chunks into Lakebase Autoscaling.
+2. `01_extract_triplets.py` — Parses PDFs with `ai_parse_document` v2.0, extracts cited triplets with `ai_extract` v2.1, aggregates cross-filing provenance, resolves entities, and materializes UC Delta tables.
+3. `02_load_lakebase_graph.py` — Computes embeddings, applies the dimension-templated `sql/schema.sql`, and synchronizes the graph + chunks snapshot into Lakebase Autoscaling.
 4. `03_graphrag_retrieval.py` — Runs hybrid GraphRAG retrieval, fuzzy `pg_trgm` + path queries, and compares Flat Vector RAG vs. GraphRAG side-by-side.
 
 Every notebook ends with a **Workspace Validation** assertion cell that verifies that phase's outputs live.
@@ -94,8 +94,9 @@ pytest knowledge-graph/tests/ -v
 
 ## Operational guardrails
 
-- **Materialize AI Functions once:** Both `ai_parse_document` and `ai_extract` run model inference per row. Always persist outputs to Delta tables (`kg_raw_parsed`, `kg_raw_mentions`) and never re-invoke them in downstream queries.
+- **Materialize AI Functions once:** Both `ai_parse_document` and `ai_extract` run model inference per row. Always persist outputs to Delta tables (`kg_raw_parsed`, `kg_raw_mentions`) and never re-invoke them in downstream queries. Extraction defaults to standard mode for short chunks; use the `extraction_mode=precision` widget only for unusually complex inputs.
 - **Pin the relation vocabulary:** Constraining predicates via `ai_extract`'s `enum` schema plus a post-extraction allowlist prevents predicate explosion (`IS_LOCATED_IN`, `OPERATES_IN_REGION`, etc.) that fragments graph traversal.
+- **Preserve cited provenance:** Logical edges remain unique, while their JSONB props retain deduplicated evidence, source chunks, confidence, and exact STRING-input citation offsets from every filing mention.
 - **Bound `max_hops` to 2 on dense graphs:** Recursive-CTE cost grows with graph density; keep `max_hops=2` by default and include per-path cycle guards (`NOT (next_id = ANY(visited))`).
 - **Calibrate `seed_floor` to your embedding model:** `seed_floor = -1.0` keeps all top-`seed_k` seeds. Under noisy corpora, raise `seed_floor` (e.g., `0.45–0.55` for `databricks-gte-large-en`) and always handle the empty-seed case (fall back to `-1.0` or decline to answer).
 - **Use `sslmode=require` and refresh OAuth tokens:** Lakebase OAuth credentials expire after 1 hour; long-running apps should refresh tokens before expiry.

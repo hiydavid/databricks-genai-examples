@@ -25,7 +25,7 @@ Conventions and hard rules live in `AGENTS.md`; user-facing setup and run instru
 ## Phase 3: Component 2a — Lakebase Autoscaling Schema, Embeddings & Graph Load — COMPLETE
 
 - Created `sql/schema.sql` (`vector`, `pg_trgm`, `graph.nodes`, `graph.edges`, `graph.node_embeddings`, `graph.chunks`, HNSW/GIN/B-tree indexes) and `02_load_lakebase_graph.py`.
-- Embeds nodes and chunks (1024d) and idempotently upserts into Lakebase Autoscaling via `w.postgres` OAuth + `psycopg` 3 (`sslmode="require"`).
+- Embeds nodes and chunks with a validated configurable dimension (1024d by default) and synchronizes the UC snapshot into Lakebase Autoscaling via `w.postgres` OAuth + `psycopg` 3 (`sslmode="require"`).
 - Validated offline with `tests/test_phase3_lakebase_load.py`.
 
 ## Phase 4: Component 2b — Hybrid GraphRAG Retrieval & Flat-RAG Comparison — COMPLETE

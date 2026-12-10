@@ -183,6 +183,8 @@ class Mention:
     confidence: float | None = None
     evidence: str = ""
     chunk_id: str = ""
+    doc_id: str = ""
+    citations: list[dict] = field(default_factory=list)
 
 
 def normalize_predicate(raw: str) -> str:
@@ -351,12 +353,12 @@ def build_gold_triplets(
     allowed_predicates: frozenset[str] | None = ALLOWED_PREDICATES,
     on_unknown: str = "drop",
 ) -> list[dict]:
-    """Rewrite raw mentions onto canonical IDs and emit portable 8-column `gold_triplets` rows."""
+    """Rewrite mentions onto canonical IDs and aggregate provenance per logical relationship."""
     if on_unknown not in ("keep", "drop"):
         raise ValueError(f"on_unknown must be 'keep' or 'drop', got {on_unknown!r}")
 
-    rows: list[dict] = []
-    seen: set[tuple[str, str, str]] = set()
+    grouped: dict[tuple[str, str, str], list[dict]] = {}
+    key_types: dict[tuple[str, str, str], tuple[str, str]] = {}
 
     for m in mentions:
         subj = (m.subject or "").strip()
@@ -380,10 +382,46 @@ def build_gold_triplets(
             s_type, o_type = o_type, s_type
 
         key = (s_id, pred, o_id)
-        if key in seen:
-            continue
-        seen.add(key)
+        key_types[key] = (s_type, o_type)
+        citations = []
+        for citation in m.citations or []:
+            if not isinstance(citation, dict):
+                continue
+            normalized = {
+                k: citation[k]
+                for k in ("id", "start", "stop")
+                if k in citation and citation[k] is not None
+            }
+            if normalized:
+                citations.append(normalized)
+        grouped.setdefault(key, []).append(
+            {
+                "doc_id": (m.doc_id or "").strip(),
+                "source_chunk_id": (m.chunk_id or "").strip(),
+                "evidence": (m.evidence or "").strip(),
+                "confidence": _clamp_confidence(m.confidence),
+                "citations": sorted(citations, key=lambda c: json.dumps(c, sort_keys=True)),
+            }
+        )
 
+    rows: list[dict] = []
+    for key in sorted(grouped):
+        s_id, pred, o_id = key
+        s_type, o_type = key_types[key]
+        unique: dict[str, dict] = {}
+        for provenance in grouped[key]:
+            unique[json.dumps(provenance, sort_keys=True)] = provenance
+        provenance = sorted(
+            unique.values(),
+            key=lambda p: (
+                -(p["confidence"] if p["confidence"] is not None else -1.0),
+                p["doc_id"],
+                p["source_chunk_id"],
+                p["evidence"],
+            ),
+        )
+        primary = next((p for p in provenance if p["evidence"]), provenance[0])
+        confidences = [p["confidence"] for p in provenance if p["confidence"] is not None]
         rows.append(
             {
                 "subject_id": s_id,
@@ -391,20 +429,30 @@ def build_gold_triplets(
                 "predicate": pred,
                 "object_id": o_id,
                 "object_type": o_type,
-                "confidence": _clamp_confidence(m.confidence),
+                "confidence": max(confidences) if confidences else None,
                 "source_method": "llm_extract",
                 "source_agent": source_agent,
-                "evidence": (m.evidence or "").strip(),
-                "source_chunk_id": (m.chunk_id or "").strip(),
+                "evidence": primary["evidence"],
+                "source_chunk_id": primary["source_chunk_id"],
+                "mention_count": len(provenance),
+                "provenance_json": json.dumps(provenance, sort_keys=True),
             }
         )
 
     for surface, kind, cid in res.same_as:
         alias_id = canonical_id(surface, kind)
-        key = (alias_id, "SAME_AS", cid)
-        if alias_id == cid or key in seen:
+        if alias_id == cid:
             continue
-        seen.add(key)
+        evidence = f"Resolved alias '{surface}' -> '{res.canonical_name.get(cid, cid)}'"
+        provenance = [
+            {
+                "doc_id": "",
+                "source_chunk_id": "",
+                "evidence": evidence,
+                "confidence": 1.0,
+                "citations": [],
+            }
+        ]
         rows.append(
             {
                 "subject_id": alias_id,
@@ -415,12 +463,14 @@ def build_gold_triplets(
                 "confidence": 1.0,
                 "source_method": "entity_resolution",
                 "source_agent": source_agent,
-                "evidence": f"Resolved alias '{surface}' -> '{res.canonical_name.get(cid, cid)}'",
+                "evidence": evidence,
                 "source_chunk_id": "",
+                "mention_count": 1,
+                "provenance_json": json.dumps(provenance, sort_keys=True),
             }
         )
 
-    return rows
+    return sorted(rows, key=lambda row: (row["subject_id"], row["predicate"], row["object_id"]))
 
 
 def assemble_nodes_and_edges(
@@ -478,12 +528,37 @@ def assemble_nodes_and_edges(
             "source_method": row.get("source_method", "llm_extract"),
             "source_agent": row.get("source_agent", ""),
         }
+        try:
+            provenance = json.loads(row.get("provenance_json") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            provenance = []
+        if not provenance:
+            provenance = [
+                {
+                    "doc_id": "",
+                    "source_chunk_id": row.get("source_chunk_id", ""),
+                    "evidence": row.get("evidence", ""),
+                    "confidence": row.get("confidence"),
+                    "citations": [],
+                }
+            ]
+        evidences = sorted({p.get("evidence", "") for p in provenance if p.get("evidence")})
+        source_chunk_ids = sorted(
+            {p.get("source_chunk_id", "") for p in provenance if p.get("source_chunk_id")}
+        )
+        props["provenance"] = provenance
+        props["mention_count"] = int(row.get("mention_count") or len(provenance))
         if row.get("confidence") is not None:
             props["confidence"] = row["confidence"]
+            props["max_confidence"] = row["confidence"]
         if row.get("evidence"):
             props["evidence"] = row["evidence"]
+        if evidences:
+            props["evidences"] = evidences
         if row.get("source_chunk_id"):
             props["source_chunk_id"] = row["source_chunk_id"]
+        if source_chunk_ids:
+            props["source_chunk_ids"] = source_chunk_ids
 
         edges_out.append(
             {

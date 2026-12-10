@@ -45,7 +45,7 @@ class TestPhase3LakebaseLoad(unittest.TestCase):
         self.assertGreaterEqual(len(fk_refs), 3, "Expected FKs for edges(src_id, dst_id) and node_embeddings")
 
         # Vector + trigram indexes
-        self.assertIn("VECTOR(1024)", sql.upper())
+        self.assertEqual(sql.count("VECTOR(__EMBEDDING_DIM__)"), 2)
         self.assertIn("USING hnsw (embedding vector_cosine_ops)", sql)
         self.assertIn("USING gin (name gin_trgm_ops)", sql)
 
@@ -73,10 +73,15 @@ class TestPhase3LakebaseLoad(unittest.TestCase):
         self.assertIn("w.postgres.generate_database_credential", code_lines)
         self.assertIn('sslmode="require"', code_lines)
         self.assertNotIn("w.database", code_lines, "Must not use retired Provisioned w.database API")
-        self.assertIn("ON CONFLICT", code_lines, "Expected idempotent upserts")
+        self.assertIn("ON CONFLICT", code_lines, "Expected idempotent synchronization upserts")
         self.assertIn("system.ai.gte-large-en", code_lines)
         self.assertIn("sql/graph_functions.sql", code_lines)
         self.assertIn("chunk_to_embed", code_lines)
+        self.assertIn("1 <= EMBEDDING_DIM <= 2000", code_lines)
+        self.assertIn("existing_vector_dimensions", code_lines)
+        self.assertIn("CREATE TEMP TABLE current_edges", code_lines)
+        self.assertIn("DELETE FROM graph.edges", code_lines)
+        self.assertIn('"__EMBEDDING_DIM__": str(EMBEDDING_DIM)', code_lines)
 
     def test_format_pgvector_validates_dimension_and_finiteness(self) -> None:
         literal = format_pgvector([0.1, -0.25, 0.5], expected_dim=3)

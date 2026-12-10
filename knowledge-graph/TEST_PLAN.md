@@ -7,7 +7,7 @@ This document defines the end-to-end **Databricks workspace test plan** for all 
 Before running Phase 1 on a Databricks workspace (configured with `--profile genie-workbench`, or any target profile), verify:
 
 1. **CLI & Authentication:** `databricks current-user me --profile <PROFILE>` succeeds (Databricks CLI `>= v1.0.0`).
-2. **Compute / Runtime requirement:** **Serverless environment v4** (`"client": "4"`) or **DBR 18.2+** — required for `ai_prep_search()` (Beta; requires DBR 18.2+ / Serverless env v3+) and `ai_parse_document` v2.0 (requires DBR 17.3+).
+2. **Compute / Runtime requirement:** **Serverless environment v4** (`"environment_version": "4"`) or **DBR 18.2+** — required for `ai_prep_search()` (Beta; requires DBR 18.2+ / Serverless env v3+) and `ai_parse_document` v2.0 (requires DBR 17.3+).
 3. **Unity Catalog target:** Choose an existing catalog where you have `CREATE SCHEMA`, `CREATE VOLUME`, and `CREATE TABLE` privileges (e.g., `genie_workbench_dev_catalog`; verify with `databricks catalogs list --profile <PROFILE>`).
 4. **Lakebase Autoscaling target:** Create a fresh Lakebase Autoscaling project (`kg-graphrag-test`) or a dedicated TTL test branch on an existing project, then capture the endpoint path (`projects/<PROJECT_ID>/branches/<BRANCH_ID>/endpoints/<ENDPOINT_ID>`).
 5. **Unity Gateway Model Services (`system.ai.*`):** Verify both models appear in `databricks ai-gateway list-model-services --parent schemas/system.ai --view BASIC --profile <PROFILE>` and that your user has `EXECUTE`:
@@ -33,7 +33,7 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
 ## Execution Workflow (Upload -> Execute -> Validate -> Track)
 
 1. **Upload folder to workspace:** Sync `knowledge-graph/` (`00`–`03` notebooks, Python helpers, and `sql/*.sql`) into `/Workspace/Users/<current_user>/knowledge-graph-test/` via `databricks workspace import-dir --overwrite` (`--sync`).
-2. **Execute notebooks in order on Serverless compute:** Submit `00_setup_and_ingest` -> `01_extract_triplets` -> `02_load_lakebase_graph` -> `03_graphrag_retrieval` via `databricks jobs submit` (`performance_target: PERFORMANCE_OPTIMIZED`, environment `client: "4"`).
+2. **Execute notebooks in order on Serverless compute:** Submit `00_setup_and_ingest` -> `01_extract_triplets` -> `02_load_lakebase_graph` -> `03_graphrag_retrieval` via `databricks jobs submit` (`performance_target: PERFORMANCE_OPTIMIZED`, `environment_version: "4"`; one-time runs do not accept job `tags`).
 3. **Validate & capture results:** Each notebook ends with an inline Workspace Validation cell that runs assertions and emits structured metrics via `dbutils.notebook.exit(json.dumps(...))`.
 4. **Track results:** `tests/run_workspace_tests.py` writes timestamped JSON records to `knowledge-graph/.test-results/run_<timestamp>.json` and updates the rolling Markdown dashboard at `knowledge-graph/.test-results/TEST_RESULTS.md` (gitignored so run URLs and emails are never committed).
 
@@ -65,7 +65,7 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
 **Objective:** Verify `ai_parse_document` v2.0 parsing, **`ai_prep_search()`** semantic chunking + context enrichment (per [Databricks `ai_prep_search` docs](https://docs.databricks.com/aws/en/sql/language-manual/functions/ai_prep_search)), `ai_extract` v2.1 pinned-ontology triplet extraction, cross-filing entity resolution, and Delta graph integrity.
 
 **`ai_prep_search()` contract verified against official docs:**
-- Requires **DBR 18.2+** or **Serverless environment v3+** (we use `"client": "4"`).
+- Requires **DBR 18.2+** or **Serverless environment v3+** (we use `"environment_version": "4"`).
 - Chains directly onto `ai_parse_document` VARIANT output: `ai_prep_search(parsed, MAP('schema', '["company", "document_type", "fiscal_year"]'))`.
 - Flattened via `LATERAL variant_explode(prepped.result:document.contents) AS chunk` (or `explode(variant_get(prep, '$.document.contents', 'ARRAY<VARIANT>'))`), yielding:
   - `chunk_id` (`STRING`) and `chunk_position` (`INT`)
@@ -77,13 +77,13 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
 | --- | --- | --- |
 | `P2-01` | PDF parsing (`ai_parse_document` v2.0) | `kg_raw_parsed` contains all 3 filings; `0` rows fail `is_variant_null(parse_error)`; each document has `element_count > 0`. |
 | `P2-02` | Semantic chunking (`ai_prep_search()`) | `ai_prep_search(parsed, MAP('schema', ...))` succeeds with `is_variant_null(prep:error_status)`; `kg_passages` contains `chunk_id`, `chunk_position`, `chunk_to_retrieve`, `chunk_to_embed`, and `metadata` for all 3 companies (`NVDA`, `AMD`, `MSFT`), with non-empty enriched `chunk_to_embed` text. |
-| `P2-03` | Structured extraction (`ai_extract` v2.1) | `kg_raw_extractions` persists VARIANT results over `chunk_to_retrieve`; `kg_raw_mentions` extracts non-null `(subject, subject_type, predicate, object, object_type)` rows with confidence scores. |
+| `P2-03` | Structured extraction (`ai_extract` v2.1) | Standard mode is the default, precision is opt-in, and `kg_raw_mentions` persists confidence plus exact citation spans from `chunk_to_retrieve`. |
 | `P2-04` | Pinned predicate vocabulary | Every distinct `predicate` in `kg_gold_triplets` belongs to `ALLOWED_PREDICATES` or `SAME_AS` (no invented predicates). |
-| `P2-05` | Portable 8-column contract & alias merges | `kg_gold_triplets` includes all 8 contract columns (`subject_id`, `subject_type`, `predicate`, `object_id`, `object_type`, `confidence`, `source_method`, `source_agent`); cross-filing aliases (e.g., TSMC / NVIDIA / AMD variants) produce auditable `SAME_AS` edges. |
+| `P2-05` | Portable contract, provenance & alias merges | `kg_gold_triplets` retains the 8 portable columns plus `mention_count` and `provenance_json`; duplicate logical edges aggregate every cited filing mention deterministically; aliases produce auditable `SAME_AS` edges. |
 | `P2-06` | Foreign-key integrity (zero orphan edges) | Anti-join of `kg_edges` (`src_id`, `dst_id`) against `kg_nodes` (`node_id`) returns `0` orphan rows. |
 
 **Common failure triage:**
-- `ai_prep_search` not found: ensure Serverless environment v3+ (`"client": "4"`) or DBR 18.2+.
+- `ai_prep_search` not found: ensure Serverless environment v3+ (`"environment_version": "4"`) or DBR 18.2+.
 - Zero rows in `kg_raw_mentions`: inspect `kg_raw_extractions` for `NOT is_variant_null(extract_error)` and verify `ai_extract` v2.1 availability in the workspace region.
 
 ---
@@ -91,17 +91,17 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
 ## Phase 3 Test Plan — Component 2a: Lakebase Autoscaling Schema, Embeddings & Graph Load
 
 **Notebook under test:** `02_load_lakebase_graph.py`  
-**Cookbook alignment:** Follows [`databricks-solutions/lakebase-cookbook/agents/graphrag`](https://github.com/databricks-solutions/lakebase-cookbook/tree/main/agents/graphrag) (`sql/schema.sql` relational `graph.nodes`, `graph.edges`, `graph.node_embeddings` + `pgvector` HNSW `vector_cosine_ops` + `pg_trgm` GIN index, plus `sql/graph_functions.sql` reusable traversal helpers `graph.edges_both`, `graph.neighbors()`, `graph.shortest_path()`, `graph.follow()`), modernized from the cookbook's commented Provisioned `w.database` scaffold to live **Lakebase Autoscaling** (`w.postgres` + `psycopg` 3 upserts) and extended with `graph.chunks` (embedding `chunk_to_embed` from `ai_prep_search()` while storing `chunk_to_retrieve`) for the Flat Vector RAG baseline.
+**Cookbook alignment:** Follows [`databricks-solutions/lakebase-cookbook/agents/graphrag`](https://github.com/databricks-solutions/lakebase-cookbook/tree/main/agents/graphrag) (`sql/schema.sql` relational `graph.nodes`, `graph.edges`, `graph.node_embeddings` + `pgvector` HNSW `vector_cosine_ops` + `pg_trgm` GIN index, plus reusable traversal helpers), modernized for live **Lakebase Autoscaling** (`w.postgres` + `psycopg` 3 snapshot synchronization) and extended with `graph.chunks` for the Flat Vector RAG baseline.
 
-**Objective:** Verify 1024-d `system.ai.gte-large-en` embedding generation via Unity Gateway, Postgres DDL + graph function deployment (`pgvector` + `pg_trgm` + `sql/graph_functions.sql`), full row-count parity with Unity Catalog, and idempotent upserts.
+**Objective:** Verify configurable-dimension embedding generation via Unity Gateway, templated Postgres DDL + graph function deployment, exact Lakebase snapshot parity with Unity Catalog, and idempotent synchronization.
 
 | Test ID | Test Case | Pass Criteria |
 | --- | --- | --- |
 | `P3-01` | 1024-d embedding generation (`system.ai.gte-large-en`) | All `kg_nodes` (`embedding_text`) and `kg_passages` (`chunk_to_embed`) embed cleanly via Unity Gateway `/ai-gateway/mlflow/v1/embeddings` with exact dimension `1024` and zero NaN/Inf values. |
-| `P3-02` | Schema, indexes & graph functions (`sql/schema.sql` + `sql/graph_functions.sql`) | `vector` and `pg_trgm` extensions active; `graph.nodes`, `graph.edges`, `graph.node_embeddings`, and `graph.chunks` exist with HNSW (`vector_cosine_ops`) and GIN (`gin_trgm_ops`) indexes; `graph.edges_both`, `graph.neighbors()`, `graph.shortest_path()`, and `graph.follow()` are installed cleanly. |
-| `P3-03` | UC-to-Lakebase row-count parity | Lakebase row counts for `nodes`, `edges`, `node_embeddings`, and `chunks` match Unity Catalog source counts (`node_embeddings == nodes`). |
+| `P3-02` | Schema, indexes & graph functions (`sql/schema.sql` + `sql/graph_functions.sql`) | Configured dimension is validated within `1–2000`; both vector columns and HNSW indexes use it; existing mismatches fail clearly unless reset recreates the vector tables. |
+| `P3-03` | UC-to-Lakebase snapshot parity | Lakebase row counts exactly match Unity Catalog and stale rows are removed transactionally (`node_embeddings == nodes`). |
 | `P3-04` | Extension & function smoke checks | `<=>` cosine self-match returns similarity `>= 0.99`; `pg_trgm` `similarity(name, 'Taiwan Semiconductor')` and `graph.neighbors()` return valid rows without error. |
-| `P3-05` | Idempotent upsert check | Re-upserting existing rows leaves `COUNT(*)` in `graph.nodes` unchanged (`ON CONFLICT DO UPDATE`). |
+| `P3-05` | Idempotent synchronization check | Re-synchronizing the same full snapshot leaves all row counts unchanged. |
 
 **Common failure triage:**
 - `42501 permission denied` on `CREATE EXTENSION`: notebook tolerates pre-existing extensions; if missing, run `CREATE EXTENSION` once as the Lakebase project owner.
@@ -120,7 +120,7 @@ python3 knowledge-graph/tests/run_workspace_tests.py \
 | --- | --- | --- |
 | `P4-01` | Fuzzy entity lookup (`pg_trgm`) | Searching `"Taiwan Semiconductor"` resolves the canonical TSMC node via `similarity()` / `word_similarity()`. |
 | `P4-02` | Reusable graph functions (`sql/graph_functions.sql`) | `graph.neighbors()`, `graph.shortest_path()`, and `graph.follow()` execute cleanly on Lakebase without cycles. |
-| `P4-03` | Hybrid GraphRAG retrieval (`sql/graphrag_retrieval.sql`) | All 3 multi-hop questions return both `hop=0` semantic seeds AND `hop>=1` expanded neighbors plus connecting `connected_edges` with evidence snippets. |
+| `P4-03` | Hybrid GraphRAG retrieval (`sql/graphrag_retrieval.sql`) | All 3 multi-hop questions return seeds, expanded neighbors, and connecting edges with scalar evidence plus aggregated cross-filing provenance. |
 | `P4-04` | Empty-seed fallback guard | Calling `graphrag_retrieve(..., seed_floor=0.999)` triggers automatic fallback to `seed_floor=-1.0` and returns non-empty context instead of synthesizing from nothing. |
 | `P4-05` | Unity Gateway Responses API synthesis | Both Flat Vector RAG (passing `chunk_to_retrieve` to the LLM) and Lakebase GraphRAG synthesize non-empty grounded answers via `/ai-gateway/mlflow/v1/responses` (`system.ai.claude-sonnet-4-6`). |
 | `P4-06` | Qualitative & latency comparison | Latency (ms) logged for both modes; GraphRAG answers surface cross-filing entities/risks (e.g., shared foundry + Taiwan/export risk) missed or fragmented in Flat Vector RAG chunks. |

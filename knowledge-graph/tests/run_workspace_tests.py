@@ -103,6 +103,7 @@ def build_base_parameters(phase: int, cfg: dict[str, str]) -> dict[str, str]:
             "schema": cfg["schema"],
             "volume": cfg["volume"],
             "max_passages_per_doc": cfg["max_passages_per_doc"],
+            "extraction_mode": cfg["extraction_mode"],
         }
     if phase == 3:
         return {
@@ -147,11 +148,10 @@ def build_submit_payload(
     payload: dict = {
         "run_name": f"knowledge-graph-phase-{phase}-{spec['notebook']}",
         "performance_target": "PERFORMANCE_OPTIMIZED",
-        "tags": {"aidevkit_project": "ai-dev-kit", "example": "knowledge-graph"},
         "tasks": [task],
     }
     env_key = f"kg_phase_{phase}_env"
-    env_spec: dict = {"client": "4"}
+    env_spec: dict = {"environment_version": "4"}
     if spec["dependencies"]:
         env_spec["dependencies"] = spec["dependencies"]
     task["environment_key"] = env_key
@@ -419,6 +419,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-chars-per-section", default="9000")
     parser.add_argument("--max-passages-per-doc", default="15")
+    parser.add_argument("--extraction-mode", default="standard", choices=["standard", "precision"])
     parser.add_argument("--embedding-dim", default="1024")
     parser.add_argument("--reset-graph-tables", default="false", choices=["false", "true"])
     parser.add_argument("--seed-k", default="4")
@@ -444,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         "sec_user_agent": args.sec_user_agent,
         "max_chars_per_section": args.max_chars_per_section,
         "max_passages_per_doc": args.max_passages_per_doc,
+        "extraction_mode": args.extraction_mode,
         "embedding_dim": args.embedding_dim,
         "reset_graph_tables": args.reset_graph_tables,
         "seed_k": args.seed_k,

@@ -35,6 +35,7 @@ class TestWorkspaceRunner(unittest.TestCase):
             "sec_user_agent": "DatabricksGenAIExample contact@example.com",
             "max_chars_per_section": "9000",
             "max_passages_per_doc": "15",
+            "extraction_mode": "standard",
             "embedding_dim": "1024",
             "reset_graph_tables": "false",
             "seed_k": "4",
@@ -46,11 +47,11 @@ class TestWorkspaceRunner(unittest.TestCase):
             self.assertEqual(payload["performance_target"], "PERFORMANCE_OPTIMIZED")
             self.assertNotIn("new_cluster", json.dumps(payload))
             self.assertNotIn("job_clusters", json.dumps(payload))
-            self.assertEqual(payload["tags"]["aidevkit_project"], "ai-dev-kit")
+            self.assertNotIn("tags", payload)
             task = payload["tasks"][0]
             self.assertIn("notebook_task", task)
             self.assertIn("base_parameters", task["notebook_task"])
-            self.assertEqual(payload["environments"][0]["spec"]["client"], "4")
+            self.assertEqual(payload["environments"][0]["spec"]["environment_version"], "4")
 
     def test_save_run_results_writes_json_and_markdown_dashboard(self) -> None:
         record = {

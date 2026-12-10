@@ -187,6 +187,40 @@ class TestPhase4Retrieval(unittest.TestCase):
         # Each unique edge appears once in the Connected Relationships section
         self.assertEqual(ctx.count("NVIDIA Corporation --[MANUFACTURED_BY]--> Taiwan Semiconductor"), 1)
 
+    def test_richer_edge_provenance_is_preserved_and_capped_in_context(self) -> None:
+        edges = [
+            {
+                "src_id": "company:nvidia",
+                "dst_id": "company:tsmc",
+                "rel": "MANUFACTURED_BY",
+                "props": {
+                    "evidence": "primary evidence",
+                    "evidences": ["primary evidence", "second filing"],
+                    "mention_count": 4,
+                    "max_confidence": 0.98,
+                    "provenance": [
+                        {"doc_id": f"filing-{i}", "evidence": f"evidence-{i}"}
+                        for i in range(4)
+                    ],
+                },
+            }
+        ]
+        rows = retrieve(
+            [1.0, 0.0, 0.0, 0.0],
+            FIXTURE_NODES,
+            edges,
+            FIXTURE_EMBEDDINGS,
+            seed_k=1,
+            max_hops=1,
+        )
+        edge = next(e for row in rows for e in row["connected_edges"])
+        self.assertEqual(edge["mention_count"], 4)
+        self.assertEqual(len(edge["provenance"]), 4)
+        context = format_graph_context(rows)
+        self.assertIn("evidence-0", context)
+        self.assertIn("evidence-2", context)
+        self.assertNotIn("evidence-3", context)
+
     def test_notebook_03_syntax_markers_and_unity_gateway_api(self) -> None:
         nb = KG_DIR / "03_graphrag_retrieval.py"
         text = nb.read_text(encoding="utf-8")

@@ -22,7 +22,7 @@ def cosine(a: list[float], b: list[float]) -> float:
 def retrieve(
     query_embedding: list[float],
     nodes: dict[str, dict],
-    edges: list[tuple[str, str, str] | tuple[str, str, str, str]],
+    edges: list[tuple[str, str, str] | tuple[str, str, str, str] | dict],
     embeddings: dict[str, list[float]],
     *,
     seed_k: int = 4,
@@ -35,7 +35,7 @@ def retrieve(
     Args:
         query_embedding: Query vector matching the node embedding dimension.
         nodes: Mapping node_id -> {"node_type", "name", "props"?}.
-        edges: Iterable of (src_id, dst_id, rel) or (src_id, dst_id, rel, evidence).
+        edges: Tuples for backward compatibility, or dictionaries with edge props/provenance.
         embeddings: Mapping node_id -> embedding vector.
         seed_k: Max semantic seed nodes.
         max_hops: Max recursive traversal depth.
@@ -60,13 +60,40 @@ def retrieve(
     if not seeds:
         return []
 
-    # Normalize edges to (src, dst, rel, evidence) and build undirected adjacency.
-    norm_edges: list[tuple[str, str, str, str]] = []
+    # Normalize tuple/dictionary edges and build undirected adjacency.
+    norm_edges: list[dict] = []
     adj: dict[str, list[tuple[str, str]]] = {}
     for edge in edges:
-        src, dst, rel = edge[0], edge[1], edge[2]
-        evidence = edge[3] if len(edge) > 3 else ""
-        norm_edges.append((src, dst, rel, evidence))
+        if isinstance(edge, dict):
+            src, dst, rel = edge["src_id"], edge["dst_id"], edge["rel"]
+            props = edge.get("props") or {}
+            max_confidence = edge.get("max_confidence")
+            if max_confidence is None:
+                max_confidence = props.get("max_confidence")
+            normalized = {
+                "src_id": src,
+                "dst_id": dst,
+                "rel": rel,
+                "evidence": edge.get("evidence") or props.get("evidence") or "",
+                "evidences": edge.get("evidences") or props.get("evidences") or [],
+                "provenance": edge.get("provenance") or props.get("provenance") or [],
+                "mention_count": edge.get("mention_count") or props.get("mention_count") or 1,
+                "max_confidence": max_confidence,
+            }
+        else:
+            src, dst, rel = edge[0], edge[1], edge[2]
+            evidence = edge[3] if len(edge) > 3 else ""
+            normalized = {
+                "src_id": src,
+                "dst_id": dst,
+                "rel": rel,
+                "evidence": evidence,
+                "evidences": [evidence] if evidence else [],
+                "provenance": [],
+                "mention_count": 1,
+                "max_confidence": None,
+            }
+        norm_edges.append(normalized)
         adj.setdefault(src, []).append((dst, rel))
         adj.setdefault(dst, []).append((src, rel))
 
@@ -103,15 +130,12 @@ def retrieve(
     # 4) Attach connecting edges inside the retrieved subgraph.
     sub_edges = [
         {
-            "src_id": src,
-            "src_name": nodes[src]["name"],
-            "rel": rel,
-            "dst_id": dst,
-            "dst_name": nodes[dst]["name"],
-            "evidence": evidence,
+            **edge,
+            "src_name": nodes[edge["src_id"]]["name"],
+            "dst_name": nodes[edge["dst_id"]]["name"],
         }
-        for src, dst, rel, evidence in norm_edges
-        if src in top_set and dst in top_set
+        for edge in norm_edges
+        if edge["src_id"] in top_set and edge["dst_id"] in top_set
     ]
     sub_edges.sort(key=lambda e: (e["rel"], e["src_id"], e["dst_id"]))
 
@@ -156,7 +180,27 @@ def format_graph_context(rows: list[dict]) -> str:
         lines.append("\nConnected Relationships & Evidence:")
         for key in sorted(unique_edges.keys()):
             e = unique_edges[key]
-            ev = f" | evidence: \"{e['evidence']}\"" if e.get("evidence") else ""
-            lines.append(f"- {e['src_name']} --[{e['rel']}]--> {e['dst_name']}{ev}")
+            evidence_parts: list[str] = []
+            provenance_items = sorted(
+                e.get("provenance") or [],
+                key=lambda item: (
+                    -(item.get("confidence") if item.get("confidence") is not None else -1.0),
+                    item.get("doc_id") or "",
+                    item.get("source_chunk_id") or "",
+                    item.get("evidence") or "",
+                ),
+            )
+            for provenance in provenance_items[:3]:
+                evidence = provenance.get("evidence") or ""
+                source = provenance.get("doc_id") or provenance.get("source_chunk_id") or ""
+                if evidence:
+                    prefix = f"[{source}] " if source else ""
+                    evidence_parts.append(f'{prefix}"{evidence}"')
+            if not evidence_parts:
+                evidence_parts = [f'"{value}"' for value in (e.get("evidences") or [])[:3] if value]
+            if not evidence_parts and e.get("evidence"):
+                evidence_parts = [f'"{e["evidence"]}"']
+            evidence_text = f" | evidence: {'; '.join(evidence_parts)}" if evidence_parts else ""
+            lines.append(f"- {e['src_name']} --[{e['rel']}]--> {e['dst_name']}{evidence_text}")
 
     return "\n".join(lines)

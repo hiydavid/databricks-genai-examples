@@ -5,12 +5,12 @@
 # MAGIC
 # MAGIC This notebook takes the resolved Unity Catalog Delta tables (`kg_nodes`, `kg_edges`, `kg_passages`) produced in Notebook 01 and loads them into **Lakebase Autoscaling Postgres** (`graph.*`):
 # MAGIC
-# MAGIC 1. Computes **1024-dimensional embeddings** (`system.ai.gte-large-en` via Unity Gateway) for every node (`embedding_text`) and passage chunk (`chunk_to_embed` from `ai_prep_search()`).
+# MAGIC 1. Reads the authoritative Unity Catalog graph snapshot and validates the configured embedding dimension (`1024` for the default `system.ai.gte-large-en`).
 # MAGIC 2. Authenticates to Lakebase Autoscaling using `w.postgres.get_endpoint` + `w.postgres.generate_database_credential` (short-lived OAuth token, `sslmode="require"`).
 # MAGIC 3. Applies `sql/schema.sql` (`pgvector`, `pg_trgm`, `graph.nodes`, `graph.edges`, `graph.node_embeddings`, `graph.chunks`, and HNSW / GIN indexes) and `sql/graph_functions.sql` (`graph.edges_both`, `graph.neighbors()`, `graph.shortest_path()`, `graph.follow()`).
-# MAGIC 4. Idempotently upserts all graph and chunk rows (storing `chunk_to_retrieve` for LLM context while indexing `chunk_to_embed` vectors) so reruns never duplicate data.
+# MAGIC 4. Synchronizes all graph and chunk rows (storing `chunk_to_retrieve` for LLM context while indexing `chunk_to_embed` vectors) so reruns replace stale data rather than accumulating it.
 # MAGIC
-# MAGIC > **Why direct `psycopg` upserts?** Lakebase Synced Tables map Unity Catalog `ARRAY` columns to Postgres `JSONB` (not `VECTOR(1024)`) and are read-only in Postgres. Direct upserts give native `pgvector` HNSW indexes and foreign-key integrity.
+# MAGIC > **Why direct `psycopg` synchronization?** Lakebase Synced Tables map Unity Catalog `ARRAY` columns to Postgres `JSONB` rather than a dimensioned `VECTOR` and are read-only in Postgres. Direct synchronization gives native `pgvector` HNSW indexes, foreign-key integrity, and exact snapshot parity.
 
 # COMMAND ----------
 
@@ -26,7 +26,7 @@ dbutils.widgets.text("catalog", "main", "Unity Catalog")
 dbutils.widgets.text("schema", "knowledge_graph", "Schema")
 dbutils.widgets.text("lakebase_endpoint", "", "Lakebase Endpoint Path (projects/.../endpoints/...)")
 dbutils.widgets.text("lakebase_database", "databricks_postgres", "Lakebase Postgres DB")
-dbutils.widgets.text("embedding_model", "system.ai.gte-large-en", "Embeddings Model (1024d)")
+dbutils.widgets.text("embedding_model", "system.ai.gte-large-en", "Embeddings Model")
 dbutils.widgets.text("embedding_dim", "1024", "Embedding Vector Dimension")
 dbutils.widgets.dropdown("reset_graph_tables", "false", ["false", "true"], "Truncate existing graph tables first?")
 
@@ -37,6 +37,9 @@ LAKEBASE_DATABASE = dbutils.widgets.get("lakebase_database").strip() or "databri
 EMBEDDING_MODEL = dbutils.widgets.get("embedding_model").strip()
 EMBEDDING_DIM = int(dbutils.widgets.get("embedding_dim") or "1024")
 RESET_GRAPH_TABLES = dbutils.widgets.get("reset_graph_tables").strip().lower() == "true"
+
+if not 1 <= EMBEDDING_DIM <= 2000:
+    raise ValueError("embedding_dim must be between 1 and 2000 for pgvector VECTOR + HNSW")
 
 if not LAKEBASE_ENDPOINT:
     raise ValueError(
@@ -55,7 +58,7 @@ print(f"Embedding Model:   {EMBEDDING_MODEL} (dim={EMBEDDING_DIM})")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 1. Read Graph Tables from Unity Catalog & Compute Embeddings
+# MAGIC ## 1. Read the Authoritative Graph Snapshot from Unity Catalog
 
 # COMMAND ----------
 
@@ -100,27 +103,17 @@ chunk_rows = spark.table(PASSAGES_TABLE).collect()
 
 print(f"Loaded from UC: {len(node_rows)} nodes, {len(edge_rows)} edges, {len(chunk_rows)} chunks")
 
-node_vectors = embed_texts([r["embedding_text"] for r in node_rows], EMBEDDING_MODEL)
-# Per Databricks ai_prep_search() docs: embed context-enriched `chunk_to_embed`, retrieve raw `chunk_to_retrieve`.
-chunk_embed_texts = [
-    (r["chunk_to_embed"] if "chunk_to_embed" in r.asDict() and r["chunk_to_embed"] else r["text"])
-    for r in chunk_rows
-]
-chunk_vectors = embed_texts(chunk_embed_texts, EMBEDDING_MODEL)
-
-node_pgvectors = [format_pgvector(v, expected_dim=EMBEDDING_DIM) for v in node_vectors]
-chunk_pgvectors = [format_pgvector(v, expected_dim=EMBEDDING_DIM) for v in chunk_vectors]
-
-print(f"Computed {len(node_pgvectors)} node embeddings and {len(chunk_pgvectors)} chunk embeddings")
-
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 2. Connect to Lakebase Autoscaling & Apply Schema DDL
+# MAGIC ## 2. Connect to Lakebase Autoscaling & Apply Dimensioned Schema DDL
+# MAGIC
+# MAGIC Schema compatibility is checked before billed embedding inference begins.
 
 # COMMAND ----------
 
 from pathlib import Path
+import re
 import psycopg
 
 
@@ -167,9 +160,17 @@ def split_sql_statements(raw_sql: str) -> list[str]:
     return statements
 
 
-def apply_sql_file(conn: psycopg.Connection, sql_path: Path) -> None:
+def apply_sql_file(
+    conn: psycopg.Connection,
+    sql_path: Path,
+    replacements: dict[str, str] | None = None,
+) -> None:
     """Apply a Postgres SQL file statement-by-statement, tolerating pre-existing extensions (42501)."""
     raw_sql = sql_path.read_text(encoding="utf-8")
+    for token, value in (replacements or {}).items():
+        raw_sql = raw_sql.replace(token, value)
+    if "__EMBEDDING_DIM__" in raw_sql:
+        raise ValueError(f"Unresolved __EMBEDDING_DIM__ placeholder in {sql_path}")
     statements = split_sql_statements(raw_sql)
     with conn.cursor() as cur:
         for stmt in statements:
@@ -187,24 +188,77 @@ def apply_sql_file(conn: psycopg.Connection, sql_path: Path) -> None:
                     raise
 
 
+def existing_vector_dimensions(conn: psycopg.Connection) -> dict[str, int]:
+    """Return declared dimensions for existing graph vector columns."""
+    rows = conn.execute(
+        """
+        SELECT c.relname, format_type(a.atttypid, a.atttypmod)
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'graph'
+          AND ((c.relname = 'node_embeddings' AND a.attname = 'embedding')
+            OR (c.relname = 'chunks' AND a.attname = 'embedding'))
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        """
+    ).fetchall()
+    dimensions: dict[str, int] = {}
+    for table_name, type_name in rows:
+        match = re.fullmatch(r"vector\((\d+)\)", type_name)
+        if match:
+            dimensions[table_name] = int(match.group(1))
+    return dimensions
+
+
 schema_path = Path("sql/schema.sql")
 functions_path = Path("sql/graph_functions.sql")
 assert schema_path.is_file(), f"Cannot find {schema_path.resolve()} — run from the knowledge-graph/ folder"
 assert functions_path.is_file(), f"Cannot find {functions_path.resolve()} — run from the knowledge-graph/ folder"
 
 with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
-    apply_sql_file(conn, schema_path)
+    dimensions = existing_vector_dimensions(conn)
+    mismatches = {table: dim for table, dim in dimensions.items() if dim != EMBEDDING_DIM}
+    if mismatches and not RESET_GRAPH_TABLES:
+        raise ValueError(
+            f"Existing Lakebase vector dimensions {mismatches} do not match embedding_dim={EMBEDDING_DIM}. "
+            "Rerun with reset_graph_tables=true to recreate dimension-dependent tables."
+        )
+    if mismatches:
+        conn.execute("DROP TABLE IF EXISTS graph.node_embeddings, graph.chunks")
+        conn.commit()
+    apply_sql_file(conn, schema_path, {"__EMBEDDING_DIM__": str(EMBEDDING_DIM)})
     apply_sql_file(conn, functions_path)
     print(f"Applied {schema_path} and {functions_path} successfully on {LAKEBASE_DATABASE}")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 3. Idempotent Upsert of Nodes, Edges, Node Embeddings, and Chunks
+# MAGIC ## 3. Compute Embeddings
 
 # COMMAND ----------
 
-def upsert_graph_to_lakebase(
+node_vectors = embed_texts([r["embedding_text"] for r in node_rows], EMBEDDING_MODEL)
+# Per Databricks ai_prep_search() docs: embed context-enriched `chunk_to_embed`, retrieve raw `chunk_to_retrieve`.
+chunk_embed_texts = [
+    (r["chunk_to_embed"] if "chunk_to_embed" in r.asDict() and r["chunk_to_embed"] else r["text"])
+    for r in chunk_rows
+]
+chunk_vectors = embed_texts(chunk_embed_texts, EMBEDDING_MODEL)
+
+node_pgvectors = [format_pgvector(v, expected_dim=EMBEDDING_DIM) for v in node_vectors]
+chunk_pgvectors = [format_pgvector(v, expected_dim=EMBEDDING_DIM) for v in chunk_vectors]
+
+print(f"Computed {len(node_pgvectors)} node embeddings and {len(chunk_pgvectors)} chunk embeddings")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 4. Synchronize Nodes, Edges, Node Embeddings, and Chunks
+
+# COMMAND ----------
+
+def sync_graph_to_lakebase(
     conn: psycopg.Connection,
     nodes_data: list,
     node_vecs: list[str],
@@ -213,7 +267,9 @@ def upsert_graph_to_lakebase(
     chunk_vecs: list[str],
     reset_first: bool = False,
 ) -> None:
-    """Upsert all graph tables inside one transaction and refresh planner statistics."""
+    """Synchronize Lakebase to the current Unity Catalog graph snapshot in one transaction."""
+    if not nodes_data or not chunks_data:
+        raise ValueError("Refusing to synchronize an empty nodes or chunks snapshot")
     with conn.cursor() as cur:
         if reset_first:
             cur.execute("TRUNCATE graph.edges, graph.node_embeddings, graph.nodes, graph.chunks")
@@ -274,6 +330,42 @@ def upsert_graph_to_lakebase(
             ],
         )
 
+        cur.execute("CREATE TEMP TABLE current_nodes (node_id TEXT PRIMARY KEY) ON COMMIT DROP")
+        cur.execute(
+            "CREATE TEMP TABLE current_edges (src_id TEXT, dst_id TEXT, rel TEXT, "
+            "PRIMARY KEY (src_id, dst_id, rel)) ON COMMIT DROP"
+        )
+        cur.execute("CREATE TEMP TABLE current_chunks (chunk_id TEXT PRIMARY KEY) ON COMMIT DROP")
+        cur.executemany(
+            "INSERT INTO current_nodes (node_id) VALUES (%s)",
+            [(r["node_id"],) for r in nodes_data],
+        )
+        cur.executemany(
+            "INSERT INTO current_edges (src_id, dst_id, rel) VALUES (%s, %s, %s)",
+            [(r["src_id"], r["dst_id"], r["rel"]) for r in edges_data],
+        )
+        cur.executemany(
+            "INSERT INTO current_chunks (chunk_id) VALUES (%s)",
+            [(r["chunk_id"],) for r in chunks_data],
+        )
+
+        cur.execute(
+            "DELETE FROM graph.edges e WHERE NOT EXISTS (SELECT 1 FROM current_edges c "
+            "WHERE c.src_id = e.src_id AND c.dst_id = e.dst_id AND c.rel = e.rel)"
+        )
+        cur.execute(
+            "DELETE FROM graph.node_embeddings e WHERE NOT EXISTS "
+            "(SELECT 1 FROM current_nodes c WHERE c.node_id = e.node_id)"
+        )
+        cur.execute(
+            "DELETE FROM graph.nodes n WHERE NOT EXISTS "
+            "(SELECT 1 FROM current_nodes c WHERE c.node_id = n.node_id)"
+        )
+        cur.execute(
+            "DELETE FROM graph.chunks ch WHERE NOT EXISTS "
+            "(SELECT 1 FROM current_chunks c WHERE c.chunk_id = ch.chunk_id)"
+        )
+
         cur.execute("ANALYZE graph.nodes")
         cur.execute("ANALYZE graph.edges")
         cur.execute("ANALYZE graph.node_embeddings")
@@ -282,7 +374,7 @@ def upsert_graph_to_lakebase(
 
 
 with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
-    upsert_graph_to_lakebase(
+    sync_graph_to_lakebase(
         conn,
         nodes_data=node_rows,
         node_vecs=node_pgvectors,
@@ -296,9 +388,9 @@ with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## 4. Workspace Validation (Phase 3)
+# MAGIC ## 5. Workspace Validation (Phase 3)
 # MAGIC
-# MAGIC Confirms Postgres row counts match Unity Catalog, `pgvector` (`<=>`) and `pg_trgm` (`similarity()`) execute cleanly, and re-running the upsert is idempotent.
+# MAGIC Confirms Postgres row counts exactly match Unity Catalog, `pgvector` (`<=>`) and `pg_trgm` (`similarity()`) execute cleanly, and re-running synchronization is idempotent.
 
 # COMMAND ----------
 
@@ -307,12 +399,12 @@ with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
     for tbl in ("nodes", "edges", "node_embeddings", "chunks"):
         counts[tbl] = conn.execute(f"SELECT COUNT(*) FROM graph.{tbl}").fetchone()[0]
 
-    assert counts["nodes"] >= len(node_rows), f"nodes count mismatch: {counts['nodes']} < {len(node_rows)}"
-    assert counts["edges"] >= len(edge_rows), f"edges count mismatch: {counts['edges']} < {len(edge_rows)}"
+    assert counts["nodes"] == len(node_rows), f"nodes count mismatch: {counts['nodes']} != {len(node_rows)}"
+    assert counts["edges"] == len(edge_rows), f"edges count mismatch: {counts['edges']} != {len(edge_rows)}"
     assert counts["node_embeddings"] == counts["nodes"], (
         f"Every node must have an embedding: nodes={counts['nodes']}, embeddings={counts['node_embeddings']}"
     )
-    assert counts["chunks"] >= len(chunk_rows), f"chunks count mismatch: {counts['chunks']} < {len(chunk_rows)}"
+    assert counts["chunks"] == len(chunk_rows), f"chunks count mismatch: {counts['chunks']} != {len(chunk_rows)}"
 
     # Smoke-test pgvector cosine distance (<=>)
     sample_vec = node_pgvectors[0]
@@ -346,14 +438,14 @@ with connect_lakebase(LAKEBASE_ENDPOINT, LAKEBASE_DATABASE) as conn:
     ).fetchall()
     assert neighbor_hits is not None, "graph.neighbors() failed"
 
-    # Idempotency check: re-upserting the first node keeps count unchanged.
-    upsert_graph_to_lakebase(
+    # Idempotency check: re-synchronizing the same full snapshot keeps counts unchanged.
+    sync_graph_to_lakebase(
         conn,
-        nodes_data=node_rows[:1],
-        node_vecs=node_pgvectors[:1],
-        edges_data=[],
-        chunks_data=[],
-        chunk_vecs=[],
+        nodes_data=node_rows,
+        node_vecs=node_pgvectors,
+        edges_data=edge_rows,
+        chunks_data=chunk_rows,
+        chunk_vecs=chunk_pgvectors,
         reset_first=False,
     )
     after_cnt = conn.execute("SELECT COUNT(*) FROM graph.nodes").fetchone()[0]

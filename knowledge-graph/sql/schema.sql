@@ -1,7 +1,7 @@
 -- Knowledge Graph & GraphRAG on Databricks Lakebase (Autoscaling Postgres)
 -- ---------------------------------------------------------------------------
 -- Uses only extensions verified as supported on Lakebase Postgres:
---   * vector  (pgvector: VECTOR(1024) + HNSW cosine index for semantic seeding)
+--   * vector  (pgvector + HNSW cosine index for semantic seeding)
 --   * pg_trgm (trigram GIN index for fuzzy entity lookup)
 --
 -- Lakebase has no native property-graph engine (no Apache AGE / Cypher).
@@ -42,10 +42,10 @@ CREATE INDEX IF NOT EXISTS edges_src_rel_idx ON graph.edges (src_id, rel);
 CREATE INDEX IF NOT EXISTS edges_dst_rel_idx ON graph.edges (dst_id, rel);
 
 -- ----------------------------------------------------------- node_embeddings
--- Dimension must match your embeddings model (1024 for databricks-gte-large-en).
+-- __EMBEDDING_DIM__ is replaced by Notebook 02 after validating the configured model dimension.
 CREATE TABLE IF NOT EXISTS graph.node_embeddings (
     node_id   TEXT         PRIMARY KEY REFERENCES graph.nodes (node_id) ON DELETE CASCADE,
-    embedding VECTOR(1024) NOT NULL
+    embedding VECTOR(__EMBEDDING_DIM__) NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS node_embeddings_hnsw
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS graph.chunks (
     company     TEXT         NOT NULL,
     chunk_index INT          NOT NULL,
     text        TEXT         NOT NULL,
-    embedding   VECTOR(1024) NOT NULL
+    embedding   VECTOR(__EMBEDDING_DIM__) NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS chunks_company_idx ON graph.chunks (company);

@@ -44,7 +44,7 @@ Copy this file to `knowledge-graph/.test-results/TEST_RESULTS.md` for manual tra
 - [ ] `P3-02` `sql/schema.sql` applied (`vector`, `pg_trgm`, HNSW + GIN indexes)
 - [ ] `P3-03` Lakebase row counts match UC Delta counts exactly
 - [ ] `P3-04` `<=>` cosine self-match (`>= 0.99`) and `pg_trgm` `similarity()` pass
-- [ ] `P3-05` Idempotent upsert preserves row counts
+- [ ] `P3-05` Idempotent snapshot synchronization preserves row counts
 
 ### Phase 4 — Hybrid GraphRAG Retrieval & Flat-RAG Comparison
 - [ ] `P4-01` `pg_trgm` fuzzy entity lookup resolves canonical entity

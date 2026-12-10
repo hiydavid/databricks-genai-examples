@@ -198,6 +198,17 @@ class TestPhase2Extraction(unittest.TestCase):
         competes = [t for t in triplets if t["predicate"] == "COMPETES_WITH"]
         self.assertEqual(len(competes), 1)
         self.assertLess(competes[0]["subject_id"], competes[0]["object_id"])
+        self.assertEqual(competes[0]["mention_count"], 2)
+        provenance = json.loads(competes[0]["provenance_json"])
+        self.assertEqual({p["source_chunk_id"] for p in provenance}, {"c0", "c1"})
+
+        reversed_triplets = build_gold_triplets(
+            list(reversed(mentions)),
+            resolve_entities(list(reversed(mentions))),
+            allowed_predicates=ALLOWED_PREDICATES,
+            on_unknown="drop",
+        )
+        self.assertEqual(triplets, reversed_triplets)
 
         # Out-of-range confidence (95.0) becomes None instead of polluting provenance
         offers = [t for t in triplets if t["predicate"] == "OFFERS_PRODUCT"]
@@ -228,7 +239,9 @@ class TestPhase2Extraction(unittest.TestCase):
         for e in edges:
             self.assertIn(e["src_id"], node_ids)
             self.assertIn(e["dst_id"], node_ids)
-            json.loads(e["props_json"])  # valid JSONB payload
+            props = json.loads(e["props_json"])
+            self.assertIn("provenance", props)
+            self.assertEqual(props["mention_count"], len(props["provenance"]))
 
         for n in nodes:
             json.loads(n["props_json"])
@@ -237,6 +250,28 @@ class TestPhase2Extraction(unittest.TestCase):
     def test_normalize_predicate_and_canonical_id(self) -> None:
         self.assertEqual(normalize_predicate(" manufactured by "), "MANUFACTURED_BY")
         self.assertEqual(canonical_id("NVIDIA Corp.", "Company"), "company:nvidia_corp")
+
+    def test_citation_spans_survive_provenance_aggregation(self) -> None:
+        mentions = [
+            Mention(
+                "NVIDIA",
+                "Company",
+                "MANUFACTURED_BY",
+                "TSMC",
+                "Company",
+                0.91,
+                "fabricated by TSMC",
+                "nvda:c1",
+                "nvda_10k.pdf",
+                [{"id": 2, "start": 14, "stop": 32}],
+            )
+        ]
+        triplets = build_gold_triplets(mentions, resolve_entities(mentions))
+        provenance = json.loads(
+            next(t for t in triplets if t["predicate"] == "MANUFACTURED_BY")["provenance_json"]
+        )
+        self.assertEqual(provenance[0]["doc_id"], "nvda_10k.pdf")
+        self.assertEqual(provenance[0]["citations"], [{"id": 2, "start": 14, "stop": 32}])
 
 
 if __name__ == "__main__":
