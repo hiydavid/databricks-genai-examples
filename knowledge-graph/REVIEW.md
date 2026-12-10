@@ -1,0 +1,26 @@
+Detailed Verification Results
+1. jobs submit payload includes unsupported tags field — CONFIRMED
+Code: run_workspace_tests.py includes "tags": {"aidevkit_project": "ai-dev-kit", "example": "knowledge-graph"} in build_submit_payload() and passes it to databricks jobs submit (line 275). test_workspace_runner.py currently asserts that "tags" is present.
+Current Docs / SDK / CLI: Per Jobs runs/submit API (and JobsExt.submit in databricks-sdk-py plus local databricks jobs submit -h on CLI v1.12.1), environments (spec.client: "4") and performance_target (PERFORMANCE_OPTIMIZED / STANDARD) are supported on runs/submit, whereas top-level tags is only supported on Jobs jobs/create and fails deserialization on one-time runs/submit.
+Fix: Remove "tags" from build_submit_payload() in run_workspace_tests.py and update test_workspace_runner.py to assert "tags" not in payload (or use usage_policy_id / DABs job definitions for tagging).
+2. Stale DBR version in README.md Quickstart — CONFIRMED
+Code: README.md says "attach a DBR 17.3+ cluster (or serverless notebook environment)", contradicting line 39 of the same file (Serverless Notebook (Environment v3+, latest recommended) or Databricks Runtime 18.2+), 01_extract_triplets.py, and TEST_PLAN.md.
+Current Docs: ai_prep_search (Beta) requires Databricks Runtime 18.2+ or Serverless environment v3+ (for VARIANT), while ai_parse_document v2.0 requires DBR 17.3+ / Serverless environment v3+. Neither runs on Classic SQL warehouses.
+Fix: Update README.md from DBR 17.3+ to DBR 18.2+ cluster (or Serverless Notebook environment v3+).
+3. ai_extract 'mode': 'precision' & omitted enableCitations — PARTIALLY CONFIRMED
+Code: 01_extract_triplets.py passes 'mode', 'precision' and 'enableConfidenceScores', 'true' on chunk_to_retrieve (STRING column), and omits 'enableCitations'.
+Current Docs (ai_extract):
+'mode': 'precision' IS valid and officially documented (prior claim refuted): Even though the local skill reference didn't list mode, current ai_extract docs list mode => 'precision' alongside version, instructions, enableCitations, and enableConfidenceScores.
+Cost caveat: Precision mode targets multi-page / deeply nested / reasoning-heavy extractions and uses ~375–725 DBUs per 1,000 inputs vs. ~30–60 DBUs for standard mode on short text — worth documenting or making configurable via widget since 01_extract_triplets.py passes short chunks.
+enableCitations (confirmed omitted, optional): enableCitations => 'true' does work on STRING inputs (chunk_to_retrieve), returning {id, start, stop} character offsets in metadata.citations (whereas PDF bbox/page_id coordinates only appear when passing ai_parse_document's VARIANT directly). Since AI_EXTRACT_SCHEMA already extracts a verbatim evidence string, adding enableCitations is optional unless exact character spans are desired.
+4. Hardcoded VECTOR(1024) vs configurable embedding_dim widget — CONFIRMED
+Code: 02_load_lakebase_graph.py exposes embedding_model and embedding_dim widgets, while schema.sql hardcodes VECTOR(1024) with CREATE TABLE IF NOT EXISTS, and test_phase3_lakebase_load.py asserts "VECTOR(1024)" in schema.sql.
+Current Docs (Lakebase Extensions, Lakebase Search / lakebase_vector, Foundation Model APIs):
+gte-large-en and bge-large-en are 1024d, qwen3-embedding-0.6b supports configurable 32–1024d, and external/custom endpoints may use 768d, 1536d, or 3072d.
+Changing embedding_dim to e.g. 768 or 1536 currently fails on Postgres INSERT with psycopg.errors.DataException: expected 1024 dimensions, not <N> (on both fresh and pre-existing tables, since reset_graph_tables=true only runs TRUNCATE).
+pgvector hnsw and ivfflat indexes support up to 2,000 dimensions for vector (and up to 4,000 dimensions via halfvec + halfvec_cosine_ops).
+Fix: Template the vector dimension in schema.sql, substitute EMBEDDING_DIM in apply_sql_file() (validating 1 <= EMBEDDING_DIM <= 2000 for vector + HNSW), check pg_attribute for existing column dimension mismatches before upsert, and update test_phase3_lakebase_load.py.
+5. Cross-filing edge provenance dropped on duplicate (src_id, rel, dst_id) — CONFIRMED
+Code: graph_pipeline.py (build_gold_triplets) and lines 469–475 (assemble_nodes_and_edges) discard every mention after the first for a (subject_id, predicate, object_id) key (fed from an unordered collect() in 01_extract_triplets.py). schema.sql enforces PRIMARY KEY (src_id, dst_id, rel) and 02_load_lakebase_graph.py overwrites props on conflict.
+Reference Pattern (databricks-solutions/lakebase-cookbook): The cookbook's agents/graphrag pattern intentionally uses PRIMARY KEY (src_id, dst_id, rel) so WITH RECURSIVE traversals don't multiply paths over duplicate edges, and stores edge metadata in props JSONB. Note test_phase2_extraction.py also asserts len(competes) == 1.
+Fix: Keep PRIMARY KEY (src_id, dst_id, rel) on graph.edges, aggregate all mentions sharing (s_id, pred, o_id) into props JSONB (provenance / evidences / source_chunk_ids, mention_count, max(confidence) while keeping scalar evidence for backward compatibility), merge props on Postgres upsert for incremental loads, and surface multi-filing evidence in graphrag_retrieval.sql and graph_retrieve.py.
